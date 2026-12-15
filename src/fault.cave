@@ -1,0 +1,2937 @@
+// Fault — text differencing, patching and three-way merging for Cave.
+//
+// The module has five parts, used in this order by most programs:
+//
+//   - Lines: `split_lines` records where each line of a buffer starts and
+//     ends. A line keeps its terminator, so a last line without a newline is
+//     a different line from the same text with one, and joining the lines
+//     gives the buffer back.
+//   - Diff: `diff_lines` (and `diff_spans`, `diff_i64`, `diff_bytes`,
+//     `diff_words`) compare two sequences and return an edit script, a
+//     `[Edit]` of index ranges into the two inputs.
+//   - Output: `hunks`, `render_unified`, `unified_diff` and `render_normal`
+//     write what `diff -u` and `diff` write; `stats` and `similarity` count.
+//   - Patches: `parse_patch` reads unified diffs (also git's), and
+//     `apply_patch` applies one file's hunks exactly or with offsets and
+//     fuzz as `patch` does, forwards or reversed.
+//   - Merge: `merge` is a three-way merge with conflict markers, as
+//     `git merge-file` writes them.
+//
+// Rules that hold for every function here:
+//   - Text is bytes. NUL bytes and invalid UTF-8 are ordinary data. Only
+//     `\n` ends a line; a `\r` before it belongs to the line.
+//   - No input makes a function trap. Index ranges that do not fit the
+//     sequences they are used with are clipped or answered as documented.
+//   - Nothing is returned by reference: results are copyable structs of
+//     offsets and indexes, and output is appended to a caller-owned buffer
+//     (`out: &mut bytes`, always the last parameter).
+//   - Indexes and offsets are `i32`, as `len` is. Line and element indexes
+//     in an `Edit` or `Hunk` count from 0; line numbers in a patch and in
+//     rendered output count from 1, as the formats do.
+//
+// The diff algorithm is Myers' O(ND) algorithm in its linear-space form,
+// built the way GNU diff builds it, so that `render_unified` is byte for
+// byte what `diff -u` prints (see `Options` for the details and the cost
+// limit that bounds the time on unrelated inputs).
+
+use std::Option
+use std::Result
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// A half-open byte range `start..end` of some buffer the caller holds.
+pub struct Span {
+    start: i32,
+    end: i32,
+}
+
+/// The lines of one buffer: `spans[i]` is line `i` including its terminator. Made by `split_lines`; the caller keeps the text.
+pub struct Lines {
+    spans: [Span],
+}
+
+/// How a line ends: `Missing` (no newline: only the last line of a buffer can be so), `Lf` (`\n`) or `CrLf` (`\r\n`).
+pub enum Terminator {
+    Missing,
+    Lf,
+    CrLf,
+}
+
+/// What an `Edit` does with its two ranges.
+///   - `Equal`: the elements `a_start..a_end` of the first sequence match
+///     `b_start..b_end` of the second, one to one;
+///   - `Delete`: `a_start..a_end` is absent from the second sequence (the
+///     `b` range is empty and marks where it would be);
+///   - `Insert`: `b_start..b_end` is absent from the first sequence (the `a`
+///     range is empty and marks where it goes);
+///   - `Replace`: `a_start..a_end` is replaced by `b_start..b_end`, both not
+///     empty.
+pub enum EditKind {
+    Equal,
+    Delete,
+    Insert,
+    Replace,
+}
+
+/// One step of an edit script: a kind and a range of each sequence. A script from this module covers both sequences from start to end, in order, without gaps, and no two neighbouring edits have the same kind.
+pub struct Edit {
+    kind: EditKind,
+    a_start: i32,
+    a_end: i32,
+    b_start: i32,
+    b_end: i32,
+}
+
+/// Which algorithm finds the edit script.
+///   - `Myers`: the default, described at `Options`;
+///   - `Patience`: lines (elements) that occur exactly once in both
+///     sequences are matched first, as the longest increasing run of them,
+///     and the stretches between are treated the same way; a stretch with no
+///     such line is compared with Myers. Often reads better on moved code;
+///     the script is valid but not always the shortest.
+pub enum Algorithm {
+    Myers,
+    Patience,
+}
+
+/// How to compare. Start from `options()` and change fields.
+///   - `algorithm`: see `Algorithm`.
+///   - `minimal`: always find a shortest edit script (as `diff -d`), at a
+///     cost of O((N+M)D) time for D differences. When false (the default)
+///     two heuristics of GNU diff apply: lines that match nothing in the
+///     other input, and some lines that match very many, are set aside
+///     before the search; and a search that has cost `cost_limit` steps
+///     without meeting in the middle is cut at its best point so far. Both
+///     give a valid script that may be longer than the shortest.
+///   - `cost_limit`: the limit just described; 0 (the default) means GNU
+///     diff's choice, the larger of 4096 and about the square root of the
+///     total length. Scripts of fewer differences than the limit are
+///     unaffected by it.
+///   - `horizon`: how many elements of the common beginning and common end
+///     stay inside the compared region instead of being trimmed. It
+///     influences the first heuristic, and a change next to lines equal to
+///     its own can only be moved down (see `diff_spans`) inside the region.
+///     GNU diff uses its context size here, so `diff -U0` and `diff -U3`
+///     can place a change differently; the default is 3, and `unified_diff`
+///     sets it to its context. Negative means 0.
+///   - `ignore_case`: `A`-`Z` compare equal to `a`-`z` (ASCII only).
+///   - `ignore_space_change`: a run of white space compares equal to any
+///     other run, and white space at the end of a line is ignored (as
+///     `diff -b`). White space is space, tab, CR, LF, VT and FF, so this
+///     also ignores a missing final newline and CRLF against LF.
+///   - `ignore_all_space`: white space is ignored altogether (`diff -w`).
+///   - `ignore_eol`: a line ending `\r\n` compares equal to the same line
+///     ending `\n`.
+/// The `ignore_` fields change only what counts as equal: edits still index the original sequences, and rendered output shows the original text (for an `Equal` range, the first input's).
+pub struct Options {
+    algorithm: Algorithm,
+    minimal: bool,
+    cost_limit: i32,
+    horizon: i32,
+    ignore_case: bool,
+    ignore_space_change: bool,
+    ignore_all_space: bool,
+    ignore_eol: bool,
+}
+
+/// A group of changes with context: lines `a_start..a_end` of the first input become lines `b_start..b_end` of the second, and `edits[edit_start..edit_end]` are the edits inside it (the first and last of them are changes).
+pub struct Hunk {
+    a_start: i32,
+    a_end: i32,
+    b_start: i32,
+    b_end: i32,
+    edit_start: i32,
+    edit_end: i32,
+}
+
+/// Counts over an edit script: elements matched (`equal`), elements only in the first sequence (`deleted`) and only in the second (`inserted`). A `Replace` counts in both.
+pub struct Stats {
+    equal: i32,
+    deleted: i32,
+    inserted: i32,
+}
+
+/// The result of `diff_words`: the tokens of each text and the edit script over them (`Edit` ranges index `a_words` and `b_words`).
+pub struct WordDiff {
+    a_words: [Span],
+    b_words: [Span],
+    edits: [Edit],
+}
+
+/// The role of a line in a patch hunk: `Context` (in both files), `Removed` (a `-` line, only in the old file) or `Added` (a `+` line, only in the new file).
+pub enum PatchLineKind {
+    Context,
+    Removed,
+    Added,
+}
+
+/// One line of a hunk. `start..end` is the line's text in the patch buffer, without the leading marker and without its newline; `no_newline` is true when the patch says the file's line has no newline (`\ No newline at end of file`).
+pub struct PatchLine {
+    kind: PatchLineKind,
+    start: i32,
+    end: i32,
+    no_newline: bool,
+}
+
+/// One hunk of a patch, as its `@@ -old_start,old_count +new_start,new_count @@` header says (line numbers from 1; a count of 0 goes with the number of the line before). Its lines are `patch.lines[line_start..line_end]`, `header_line` is the header's line number in the patch, and `section` is the text after the second `@@` (without the space), often a function name.
+pub struct PatchHunk {
+    old_start: i32,
+    old_count: i32,
+    new_start: i32,
+    new_count: i32,
+    line_start: i32,
+    line_end: i32,
+    header_line: i32,
+    section: Span,
+}
+
+/// The changes to one file. `old_name` and `new_name` are the names from the `---` and `+++` lines (or from git's `rename`/`copy` lines or its `diff --git` line when those are all there is), unquoted, with any `a/` or `b/` prefix still on; either may be empty or `/dev/null`. Its hunks are `patch.hunks[hunk_start..hunk_end]`. `old_mode` and `new_mode` are git's file modes as numbers (octal 100644 is 33188), or -1 when the patch names none. `header_line` is the line number where the file's part of the patch starts.
+pub struct FilePatch {
+    old_name: bytes,
+    new_name: bytes,
+    hunk_start: i32,
+    hunk_end: i32,
+    header_line: i32,
+    old_mode: i32,
+    new_mode: i32,
+    is_new: bool,
+    is_delete: bool,
+    is_rename: bool,
+    is_copy: bool,
+    is_binary: bool,
+}
+
+/// A parsed patch: its files, and all their hunks and hunk lines in order. Spans index the buffer that was parsed, which the caller keeps.
+pub struct Patch {
+    files: [FilePatch],
+    hunks: [PatchHunk],
+    lines: [PatchLine],
+}
+
+/// What is wrong with a patch.
+///   - `BadHunkHeader`: a line starting `@@ -` that is not
+///     `@@ -N[,N] +N[,N] @@`, or a number in it over 2147483647;
+///   - `BadHunkLine`: inside a hunk, a line that starts with none of space,
+///     `-`, `+` and `\`, or a line of a kind the header's counts leave no
+///     room for;
+///   - `TruncatedHunk`: the patch ends before a hunk has the lines its
+///     header counts;
+///   - `StrayNoNewline`: a `\ No newline at end of file` line with no hunk
+///     line before it;
+///   - `BadFileName`: a quoted file name with a bad escape or no closing
+///     quote.
+pub enum ParseErrorKind {
+    BadHunkHeader,
+    BadHunkLine,
+    TruncatedHunk,
+    StrayNoNewline,
+    BadFileName,
+}
+
+/// A patch parsing error: what is wrong and the line number (from 1) of the patch line where it was found. For `TruncatedHunk` that is one past the last line.
+pub struct ParseError {
+    kind: ParseErrorKind,
+    line: i32,
+}
+
+/// What happened to one hunk: `Applied`, `AlreadyApplied` (the file already has the hunk's new lines there, so nothing was changed) or `Rejected` (no place was found; the file is left as it is around there).
+pub enum HunkStatus {
+    Applied,
+    AlreadyApplied,
+    Rejected,
+}
+
+/// The outcome for one hunk. `line` is the line number (from 1) in the patched text where the hunk's lines start, as `patch` reports it, 0 if rejected; `offset` is how many lines further down the text (negative: up) the hunk was found than its header said, 0 meaning exactly in place; `fuzz` is how many context lines at each end were disregarded to make it fit.
+pub struct HunkResult {
+    status: HunkStatus,
+    line: i32,
+    offset: i32,
+    fuzz: i32,
+}
+
+/// How to apply a patch. Start from `apply_options()`.
+///   - `fuzz`: the most context lines to disregard at each end of a hunk
+///     when it does not fit as written (`patch -F`, default 2). 0 demands
+///     that every context line match.
+///   - `max_offset`: how far, in lines, from its stated place a hunk may
+///     be moved; -1 (the default) is any distance, 0 is nowhere else.
+///   - `reverse`: undo the patch: removed lines are added and added lines
+///     removed (`patch -R`).
+///   - `detect_applied`: when a hunk does not fit as written, see whether
+///     its result is already there and report `AlreadyApplied` instead of
+///     trying fuzz (default true).
+pub struct ApplyOptions {
+    fuzz: i32,
+    max_offset: i32,
+    reverse: bool,
+    detect_applied: bool,
+}
+
+/// The result of `apply_patch`: one `HunkResult` per hunk of the file, in order, and how many hunks ended in each state.
+pub struct ApplyReport {
+    hunks: [HunkResult],
+    applied: i32,
+    already_applied: i32,
+    rejected: i32,
+}
+
+/// How to merge. Start from `merge_options()`.
+///   - `ours_label`, `base_label`, `theirs_label`: text written after the
+///     `<<<<<<<`, `|||||||` and `>>>>>>>` markers; an empty label writes
+///     the marker alone.
+///   - `diff3`: also show the base version of each conflict, between
+///     `|||||||` and `=======`.
+///   - `refine`: (ignored with `diff3`) compare the two sides of each
+///     conflict and keep only the lines that differ inside the markers;
+///     then join conflicts separated by three or fewer lines, or by lines
+///     without a letter or digit. This is what `git merge-file` does.
+///     Default true.
+///   - `marker_size`: the length of the marker runs; values under 1 mean 7.
+pub struct MergeOptions {
+    ours_label: bytes,
+    base_label: bytes,
+    theirs_label: bytes,
+    diff3: bool,
+    refine: bool,
+    marker_size: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn min_i32(a: i32, b: i32) -> i32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn max_i32(a: i32, b: i32) -> i32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        return lo
+    }
+    if v > hi {
+        return hi
+    }
+    return v
+}
+
+fn is_space(c: u8) -> bool {
+    return c == ' ' || (c >= 9 && c <= 13)
+}
+
+fn is_alnum(c: u8) -> bool {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// Appends text[start..end], clipped to the buffer.
+fn append_range(text: &[u8], start: i32, end: i32, out: &mut bytes) {
+    let n = len(text)
+    let s = clamp_i32(start, 0, n)
+    let e = clamp_i32(end, s, n)
+    if s < e {
+        std::append_byte_slice(out, text[s:e])
+    }
+}
+
+// Line `index` of `lines`, or an empty span when there is no such line.
+fn span_at(spans: &[Span], index: i32) -> Span {
+    if index < 0 || index >= len(spans) {
+        return Span { start: 0, end: 0 }
+    }
+    return spans[index]
+}
+
+fn spans_valid(spans: &[Span], n: i32) -> bool {
+    for s in spans {
+        if s.start < 0 || s.end < s.start || s.end > n {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_equal_kind(k: EditKind) -> bool {
+    match k {
+        Equal => { return true }
+        _ => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lines
+// ---------------------------------------------------------------------------
+
+/// Splits `text` into lines. Each `\n` ends a line and belongs to it; bytes after the last `\n` form a last line without a terminator. Empty text has no lines. O(n).
+pub fn split_lines(text: &[u8]) -> Lines {
+    var spans: [Span] = seq_new()
+    let n = len(text)
+    var start = 0
+    for i in 0..n {
+        if text[i] == '\n' {
+            push(spans, Span { start: start, end: i + 1 })
+            start = i + 1
+        }
+    }
+    if start < n {
+        push(spans, Span { start: start, end: n })
+    }
+    return Lines { spans: spans }
+}
+
+/// The number of lines.
+pub fn line_count(lines: &Lines) -> i32 {
+    return len(lines.spans)
+}
+
+/// The byte range of line `index` including its terminator, or an empty span at 0 when `index` is out of range.
+pub fn line_span(lines: &Lines, index: i32) -> Span {
+    return span_at(&lines.spans, index)
+}
+
+/// How line `index` of `text` ends. `Missing` also when `index` is out of range or the span does not fit `text`.
+pub fn line_terminator(text: &[u8], lines: &Lines, index: i32) -> Terminator {
+    let s = span_at(&lines.spans, index)
+    if s.start < 0 || s.end <= s.start || s.end > len(text) {
+        return Terminator::Missing
+    }
+    if text[s.end - 1] != '\n' {
+        return Terminator::Missing
+    }
+    if s.end - s.start >= 2 && text[s.end - 2] == '\r' {
+        return Terminator::CrLf
+    }
+    return Terminator::Lf
+}
+
+/// The byte range of line `index` of `text` without its terminator (`\n` or `\r\n`); an empty span at 0 when `index` is out of range.
+pub fn line_content(text: &[u8], lines: &Lines, index: i32) -> Span {
+    let s = span_at(&lines.spans, index)
+    match line_terminator(text, lines, index) {
+        Missing => { return s }
+        Lf => { return Span { start: s.start, end: s.end - 1 } }
+        CrLf => { return Span { start: s.start, end: s.end - 2 } }
+    }
+}
+
+/// True when `text` is not empty and its last line has no `\n`: the case `diff` reports as "\ No newline at end of file".
+pub fn missing_final_newline(text: &[u8], lines: &Lines) -> bool {
+    let n = len(lines.spans)
+    if n == 0 {
+        return false
+    }
+    match line_terminator(text, lines, n - 1) {
+        Missing => { return true }
+        _ => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comparison keys and interning
+// ---------------------------------------------------------------------------
+
+// Key modes: bit 0 ignore case, bit 1 ignore space change, bit 2 ignore all
+// space, bit 3 ignore CR before a final LF. Mode 0 compares bytes.
+fn key_mode(o: &Options) -> i32 {
+    var m = 0
+    if o.ignore_case {
+        m = m | 1
+    }
+    if o.ignore_all_space {
+        m = m | 4
+    } else if o.ignore_space_change {
+        m = m | 2
+    } else if o.ignore_eol {
+        m = m | 8
+    }
+    return m
+}
+
+// The next byte of the key of s[..end] at `*pos` under `mode`, or -1 when the
+// key is finished. Advances `*pos`.
+fn key_next(s: &[u8], end: i32, pos: &mut i32, mode: i32) -> i32 {
+    var p = *pos
+    if p >= end {
+        return -1
+    }
+    var c = s[p]
+    if (mode & 4) != 0 {
+        while is_space(c) {
+            p += 1
+            if p >= end {
+                *pos = p
+                return -1
+            }
+            c = s[p]
+        }
+    } else if (mode & 2) != 0 {
+        if is_space(c) {
+            while p < end && is_space(s[p]) {
+                p += 1
+            }
+            *pos = p
+            if p >= end {
+                return -1
+            }
+            return 32
+        }
+    } else if (mode & 8) != 0 {
+        if c == '\r' && p + 2 == end && s[p + 1] == '\n' {
+            p += 1
+            c = '\n'
+        }
+    }
+    *pos = p + 1
+    if (mode & 1) != 0 && c >= 'A' && c <= 'Z' {
+        return (c as i32) + 32
+    }
+    return c as i32
+}
+
+fn key_hash(s: &[u8], start: i32, end: i32, mode: i32) -> i64 {
+    var h: i64 = 1469598103934665603
+    if mode == 0 {
+        for i in start..end {
+            h = (h ^ (s[i] as i64)) * 1099511628211
+        }
+        return h
+    }
+    var p = start
+    while true {
+        let c = key_next(s, end, &mut p, mode)
+        if c < 0 {
+            break
+        }
+        h = (h ^ (c as i64)) * 1099511628211
+    }
+    return h
+}
+
+fn key_eq(x: &[u8], xs: i32, xe: i32, y: &[u8], ys: i32, ye: i32, mode: i32) -> bool {
+    if mode == 0 {
+        if xe - xs != ye - ys {
+            return false
+        }
+        return std::bytes_eq(x[xs:xe], y[ys:ye])
+    }
+    var p = xs
+    var q = ys
+    while true {
+        let c = key_next(x, xe, &mut p, mode)
+        let d = key_next(y, ye, &mut q, mode)
+        if c != d {
+            return false
+        }
+        if c < 0 {
+            return true
+        }
+    }
+    return true
+}
+
+// Gives each distinct key a small integer. A slot holds a class number or -1;
+// a class remembers one span (in text 0, 1 or 2) that has its key, and the
+// key's hash. Equal hashes are confirmed by comparing keys, so two spans get
+// the same class exactly when their keys are equal.
+struct Interner {
+    slots: [i32],
+    mask: i32,
+    side: [i32],
+    start: [i32],
+    end: [i32],
+    hash: [i64],
+}
+
+fn interner_new(expected: i32) -> Interner {
+    var cap = 16
+    while cap < 1073741824 && (cap as i64) < (expected as i64) * 2 {
+        cap = cap * 2
+    }
+    var slots: [i32] = seq_new()
+    for i in 0..cap {
+        push(slots, -1)
+    }
+    return Interner { slots: slots, mask: cap - 1, side: seq_new(), start: seq_new(), end: seq_new(), hash: seq_new() }
+}
+
+fn intern(it: &mut Interner, t0: &[u8], t1: &[u8], t2: &[u8], side: i32, start: i32, end: i32, mode: i32) -> i32 {
+    var s = t0
+    if side == 1 {
+        s = t1
+    } else if side == 2 {
+        s = t2
+    }
+    let h = key_hash(s, start, end, mode)
+    var slot = (((h >> 17) ^ h) & (it.mask as i64)) as i32
+    while true {
+        let id = it.slots[slot]
+        if id < 0 {
+            break
+        }
+        if it.hash[id] == h {
+            let rs = it.side[id]
+            var r = t0
+            if rs == 1 {
+                r = t1
+            } else if rs == 2 {
+                r = t2
+            }
+            if key_eq(r, it.start[id], it.end[id], s, start, end, mode) {
+                return id
+            }
+        }
+        slot = (slot + 1) & it.mask
+    }
+    let fresh = len(it.hash)
+    it.slots[slot] = fresh
+    push(it.side, side)
+    push(it.start, start)
+    push(it.end, end)
+    push(it.hash, h)
+    return fresh
+}
+
+// The same for 64-bit integers.
+struct IntInterner {
+    slots: [i32],
+    mask: i32,
+    values: [i64],
+}
+
+fn int_interner_new(expected: i32) -> IntInterner {
+    var cap = 16
+    while cap < 1073741824 && (cap as i64) < (expected as i64) * 2 {
+        cap = cap * 2
+    }
+    var slots: [i32] = seq_new()
+    for i in 0..cap {
+        push(slots, -1)
+    }
+    return IntInterner { slots: slots, mask: cap - 1, values: seq_new() }
+}
+
+fn intern_int(it: &mut IntInterner, v: i64) -> i32 {
+    let h = v * 6364136223846793005
+    var slot = (((h >> 29) ^ h) & (it.mask as i64)) as i32
+    while true {
+        let id = it.slots[slot]
+        if id < 0 {
+            break
+        }
+        if it.values[id] == v {
+            return id
+        }
+        slot = (slot + 1) & it.mask
+    }
+    let fresh = len(it.values)
+    it.slots[slot] = fresh
+    push(it.values, v)
+    return fresh
+}
+
+// ---------------------------------------------------------------------------
+// The Myers search (after GNU diffseq)
+// ---------------------------------------------------------------------------
+
+// A sub-problem: compare xa[xoff..xlim] with xb[yoff..ylim].
+struct Box {
+    xoff: i32,
+    xlim: i32,
+    yoff: i32,
+    ylim: i32,
+    minimal: bool,
+}
+
+// A point both halves of an edit path pass through, and whether each half
+// must still be searched for a shortest path.
+struct Part {
+    xmid: i32,
+    ymid: i32,
+    lo_minimal: bool,
+    hi_minimal: bool,
+}
+
+// Finds the midpoint of a shortest edit path through the box by searching
+// from both corners at once. `fd` and `bd` hold, per diagonal, the furthest
+// point reached forwards and backwards; diagonal d (x - y) is stored at
+// d + len(xb) + 1. Neither end of the box may be empty. After `limit` steps
+// without the searches meeting (and unless the box demands a shortest path)
+// the better of the two furthest points is returned instead.
+fn find_middle(xa: &[i32], xb: &[i32], fd: &mut [i32], bd: &mut [i32], bx: Box, limit: i32) -> Part {
+    let xoff = bx.xoff
+    let xlim = bx.xlim
+    let yoff = bx.yoff
+    let ylim = bx.ylim
+    let off = len(xb) + 1
+    let dmin = xoff - ylim
+    let dmax = xlim - yoff
+    let fmid = xoff - yoff
+    let bmid = xlim - ylim
+    var fmin = fmid
+    var fmax = fmid
+    var bmin = bmid
+    var bmax = bmid
+    let odd = ((fmid - bmid) & 1) != 0
+    fd[fmid + off] = xoff
+    bd[bmid + off] = xlim
+    var c = 1
+    while true {
+        // Extend the forward search by one edit step on each diagonal.
+        if fmin > dmin {
+            fmin -= 1
+            fd[fmin - 1 + off] = -1
+        } else {
+            fmin += 1
+        }
+        if fmax < dmax {
+            fmax += 1
+            fd[fmax + 1 + off] = -1
+        } else {
+            fmax -= 1
+        }
+        var d = fmax
+        while d >= fmin {
+            let tlo = fd[d - 1 + off]
+            let thi = fd[d + 1 + off]
+            var x = tlo + 1
+            if tlo < thi {
+                x = thi
+            }
+            var y = x - d
+            while x < xlim && y < ylim && xa[x] == xb[y] {
+                x += 1
+                y += 1
+            }
+            fd[d + off] = x
+            if odd && bmin <= d && d <= bmax && bd[d + off] <= x {
+                return Part { xmid: x, ymid: y, lo_minimal: true, hi_minimal: true }
+            }
+            d -= 2
+        }
+        // The same for the backward search.
+        if bmin > dmin {
+            bmin -= 1
+            bd[bmin - 1 + off] = 2147483647
+        } else {
+            bmin += 1
+        }
+        if bmax < dmax {
+            bmax += 1
+            bd[bmax + 1 + off] = 2147483647
+        } else {
+            bmax -= 1
+        }
+        d = bmax
+        while d >= bmin {
+            let tlo = bd[d - 1 + off]
+            let thi = bd[d + 1 + off]
+            var x = thi - 1
+            if tlo < thi {
+                x = tlo
+            }
+            var y = x - d
+            while xoff < x && yoff < y && xa[x - 1] == xb[y - 1] {
+                x -= 1
+                y -= 1
+            }
+            bd[d + off] = x
+            if !odd && fmin <= d && d <= fmax && x <= fd[d + off] {
+                return Part { xmid: x, ymid: y, lo_minimal: true, hi_minimal: true }
+            }
+            d -= 2
+        }
+        if !bx.minimal && c >= limit {
+            // Give up: split at the forward point with the largest x + y or
+            // the backward point with the smallest, whichever got further.
+            var fxybest = -1
+            var fxbest = 0
+            d = fmax
+            while d >= fmin {
+                var x = min_i32(fd[d + off], xlim)
+                var y = x - d
+                if ylim < y {
+                    x = ylim + d
+                    y = ylim
+                }
+                if fxybest < x + y {
+                    fxybest = x + y
+                    fxbest = x
+                }
+                d -= 2
+            }
+            var bxybest = 2147483647
+            var bxbest = 0
+            d = bmax
+            while d >= bmin {
+                var x = max_i32(xoff, bd[d + off])
+                var y = x - d
+                if y < yoff {
+                    x = yoff + d
+                    y = yoff
+                }
+                if x + y < bxybest {
+                    bxybest = x + y
+                    bxbest = x
+                }
+                d -= 2
+            }
+            if (xlim + ylim) - bxybest < fxybest - (xoff + yoff) {
+                return Part { xmid: fxbest, ymid: fxybest - fxbest, lo_minimal: true, hi_minimal: false }
+            }
+            return Part { xmid: bxbest, ymid: bxybest - bxbest, lo_minimal: false, hi_minimal: true }
+        }
+        c += 1
+    }
+    return Part { xmid: xoff, ymid: yoff, lo_minimal: true, hi_minimal: true }
+}
+
+// Compares the box and marks every element that is not part of the common
+// subsequence found: `ca[ra[x] + 1]` for a deletion, `cb[rb[y] + 1]` for an
+// insertion. Divide and conquer with an explicit stack; the smaller half is
+// taken first, so the stack stays O(log(N+M)) deep.
+fn compare_box(xa: &[i32], xb: &[i32], ra: &[i32], rb: &[i32], ca: &mut [bool], cb: &mut [bool], fd: &mut [i32], bd: &mut [i32], first: Box, limit: i32) {
+    var stack: [Box] = seq_new()
+    push(stack, first)
+    while true {
+        match pop(stack) {
+            Some(bx) => {
+                var xoff = bx.xoff
+                var xlim = bx.xlim
+                var yoff = bx.yoff
+                var ylim = bx.ylim
+                while xoff < xlim && yoff < ylim && xa[xoff] == xb[yoff] {
+                    xoff += 1
+                    yoff += 1
+                }
+                while xoff < xlim && yoff < ylim && xa[xlim - 1] == xb[ylim - 1] {
+                    xlim -= 1
+                    ylim -= 1
+                }
+                if xoff == xlim {
+                    while yoff < ylim {
+                        cb[rb[yoff] + 1] = true
+                        yoff += 1
+                    }
+                } else if yoff == ylim {
+                    while xoff < xlim {
+                        ca[ra[xoff] + 1] = true
+                        xoff += 1
+                    }
+                } else {
+                    let p = find_middle(xa, xb, fd, bd, Box { xoff: xoff, xlim: xlim, yoff: yoff, ylim: ylim, minimal: bx.minimal }, limit)
+                    let lo = Box { xoff: xoff, xlim: p.xmid, yoff: yoff, ylim: p.ymid, minimal: p.lo_minimal }
+                    let hi = Box { xoff: p.xmid, xlim: xlim, yoff: p.ymid, ylim: ylim, minimal: p.hi_minimal }
+                    if (p.xmid - xoff) + (p.ymid - yoff) < (xlim - p.xmid) + (ylim - p.ymid) {
+                        push(stack, hi)
+                        push(stack, lo)
+                    } else {
+                        push(stack, lo)
+                        push(stack, hi)
+                    }
+                }
+            }
+            None => {
+                break
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Setting lines aside before the search (after GNU diff)
+// ---------------------------------------------------------------------------
+
+// Decides which elements of one sequence to leave out of the search: 1 for
+// an element whose class does not occur in the other sequence, 2
+// (provisionally) for one whose class occurs there more than `many` times;
+// then keeps the provisional marks only inside runs of marked elements that
+// begin and end with a firm one, are mostly firm, and away from the run's
+// ends. The result is 0 (keep) or non-zero (set aside) per element.
+fn discard_marks(ids: &[i32], other_counts: &[i32]) -> [u8] {
+    let end = len(ids)
+    var marks: [u8] = seq_new()
+    var many = 5
+    var tem = end / 64
+    while true {
+        tem = tem >> 2
+        if tem <= 0 {
+            break
+        }
+        many = many * 2
+    }
+    for i in 0..end {
+        let nmatch = other_counts[ids[i]]
+        if nmatch == 0 {
+            push(marks, 1)
+        } else if nmatch > many {
+            push(marks, 2)
+        } else {
+            push(marks, 0)
+        }
+    }
+    var i = 0
+    while i < end {
+        if marks[i] == 2 {
+            marks[i] = 0
+        } else if marks[i] != 0 {
+            // A firm mark: find the run of marks it starts.
+            var provisional = 0
+            var j = i
+            while j < end {
+                if marks[j] == 0 {
+                    break
+                }
+                if marks[j] == 2 {
+                    provisional += 1
+                }
+                j += 1
+            }
+            // Provisional marks at the end of the run do not stand.
+            while j > i && marks[j - 1] == 2 {
+                j -= 1
+                marks[j] = 0
+                provisional -= 1
+            }
+            let length = j - i
+            if provisional * 4 > length {
+                // A quarter of the run is provisional: none of them stand.
+                while j > i {
+                    j -= 1
+                    if marks[j] == 2 {
+                        marks[j] = 0
+                    }
+                }
+            } else {
+                var minimum = 1
+                var t = length >> 2
+                while true {
+                    t = t >> 2
+                    if t <= 0 {
+                        break
+                    }
+                    minimum = minimum << 1
+                }
+                minimum += 1
+                // A sub-run of `minimum` or more provisional marks does not
+                // stand.
+                var consec = 0
+                j = 0
+                while j < length {
+                    if marks[i + j] != 2 {
+                        consec = 0
+                    } else {
+                        consec += 1
+                        if minimum == consec {
+                            j -= consec
+                        } else if minimum < consec {
+                            marks[i + j] = 0
+                        }
+                    }
+                    j += 1
+                }
+                // From the start of the run, until three firm marks in a row
+                // or the first firm mark eight or more in, provisional marks
+                // do not stand.
+                consec = 0
+                j = 0
+                while j < length {
+                    if j >= 8 && marks[i + j] == 1 {
+                        break
+                    }
+                    if marks[i + j] == 2 {
+                        consec = 0
+                        marks[i + j] = 0
+                    } else if marks[i + j] == 0 {
+                        consec = 0
+                    } else {
+                        consec += 1
+                    }
+                    if consec == 3 {
+                        break
+                    }
+                    j += 1
+                }
+                i += length - 1
+                // The same from the end of the run.
+                consec = 0
+                j = 0
+                while j < length {
+                    if j >= 8 && marks[i - j] == 1 {
+                        break
+                    }
+                    if marks[i - j] == 2 {
+                        consec = 0
+                        marks[i - j] = 0
+                    } else if marks[i - j] == 0 {
+                        consec = 0
+                    } else {
+                        consec += 1
+                    }
+                    if consec == 3 {
+                        break
+                    }
+                    j += 1
+                }
+            }
+        }
+        i += 1
+    }
+    return marks
+}
+
+// ---------------------------------------------------------------------------
+// Sliding changes (after GNU diff's shift_boundaries)
+// ---------------------------------------------------------------------------
+
+// A run of changed lines whose first line equals the line after the run can
+// be slid down by one, and likewise up. This moves every run of `ch` as far
+// down as it goes (merging runs that meet), except that a run that can line
+// up with a run of changes in the other sequence stops there. `ch` and `och`
+// are change flags stored at index + 1 (so index 0 and the last are false
+// sentinels); `eq` holds the classes of `ch`'s sequence.
+fn shift_changes(ch: &mut [bool], och: &[bool], eq: &[i32]) {
+    let n = len(eq)
+    var i = 0
+    var j = 0
+    while true {
+        // Find the next run, keeping `j` at the matching place in the other
+        // sequence.
+        while i < n && !ch[i + 1] {
+            while och[j + 1] {
+                j += 1
+            }
+            j += 1
+            i += 1
+        }
+        if i == n {
+            break
+        }
+        var start = i
+        i += 1
+        while ch[i + 1] {
+            i += 1
+        }
+        while och[j + 1] {
+            j += 1
+        }
+        var corresponding = n
+        while true {
+            let runlength = i - start
+            // Slide up while the line before the run equals its last line.
+            while start > 0 && eq[start - 1] == eq[i - 1] {
+                start -= 1
+                ch[start + 1] = true
+                i -= 1
+                ch[i + 1] = false
+                while ch[start] {
+                    start -= 1
+                }
+                j -= 1
+                while och[j + 1] {
+                    j -= 1
+                }
+            }
+            // The last place where the run's end met a change in the other
+            // sequence, or n if none.
+            corresponding = n
+            if och[j] {
+                corresponding = i
+            }
+            // Slide down while the first line of the run equals the line
+            // after it.
+            while i != n && eq[start] == eq[i] {
+                ch[start + 1] = false
+                start += 1
+                ch[i + 1] = true
+                i += 1
+                while ch[i + 1] {
+                    i += 1
+                }
+                j += 1
+                while och[j + 1] {
+                    corresponding = i
+                    j += 1
+                }
+            }
+            if runlength == i - start {
+                break
+            }
+        }
+        // Slide back up to line up with the other sequence's change.
+        while corresponding < i {
+            start -= 1
+            ch[start + 1] = true
+            i -= 1
+            ch[i + 1] = false
+            j -= 1
+            while och[j + 1] {
+                j -= 1
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Patience
+// ---------------------------------------------------------------------------
+
+// An element unique in both sequences: its index in each.
+struct Anchor {
+    a: i32,
+    b: i32,
+}
+
+fn patience_search(ida: &[i32], idb: &[i32], ncls: i32, ca: &mut [bool], cb: &mut [bool], fd: &mut [i32], bd: &mut [i32], minimal: bool, limit: i32) {
+    let n = len(ida)
+    let m = len(idb)
+    var ra: [i32] = seq_new()
+    for i in 0..n {
+        push(ra, i)
+    }
+    var rb: [i32] = seq_new()
+    for j in 0..m {
+        push(rb, j)
+    }
+    var cnt_a: [i32] = seq_new()
+    var cnt_b: [i32] = seq_new()
+    var pos_b: [i32] = seq_new()
+    for k in 0..ncls {
+        push(cnt_a, 0)
+        push(cnt_b, 0)
+        push(pos_b, 0)
+    }
+    var stack: [Box] = seq_new()
+    push(stack, Box { xoff: 0, xlim: n, yoff: 0, ylim: m, minimal: minimal })
+    while true {
+        match pop(stack) {
+            Some(bx) => {
+                var xoff = bx.xoff
+                var xlim = bx.xlim
+                var yoff = bx.yoff
+                var ylim = bx.ylim
+                while xoff < xlim && yoff < ylim && ida[xoff] == idb[yoff] {
+                    xoff += 1
+                    yoff += 1
+                }
+                while xoff < xlim && yoff < ylim && ida[xlim - 1] == idb[ylim - 1] {
+                    xlim -= 1
+                    ylim -= 1
+                }
+                if xoff == xlim {
+                    while yoff < ylim {
+                        cb[yoff + 1] = true
+                        yoff += 1
+                    }
+                } else if yoff == ylim {
+                    while xoff < xlim {
+                        ca[xoff + 1] = true
+                        xoff += 1
+                    }
+                } else {
+                    for i in xoff..xlim {
+                        cnt_a[ida[i]] = cnt_a[ida[i]] + 1
+                    }
+                    for j in yoff..ylim {
+                        cnt_b[idb[j]] = cnt_b[idb[j]] + 1
+                        pos_b[idb[j]] = j
+                    }
+                    var anchors: [Anchor] = seq_new()
+                    for i in xoff..xlim {
+                        let id = ida[i]
+                        if cnt_a[id] == 1 && cnt_b[id] == 1 {
+                            push(anchors, Anchor { a: i, b: pos_b[id] })
+                        }
+                    }
+                    for i in xoff..xlim {
+                        cnt_a[ida[i]] = 0
+                    }
+                    for j in yoff..ylim {
+                        cnt_b[idb[j]] = 0
+                    }
+                    // Longest run of anchors increasing in both sequences:
+                    // `tails[k]` is the anchor ending the best run of length
+                    // k + 1 so far, `prev` links each anchor to the one
+                    // before it in its run.
+                    var tails: [i32] = seq_new()
+                    var prev: [i32] = seq_new()
+                    for t in 0..len(anchors) {
+                        let bj = anchors[t].b
+                        var lo = 0
+                        var hi = len(tails)
+                        while lo < hi {
+                            let mid = (lo + hi) / 2
+                            if anchors[tails[mid]].b < bj {
+                                lo = mid + 1
+                            } else {
+                                hi = mid
+                            }
+                        }
+                        if lo > 0 {
+                            push(prev, tails[lo - 1])
+                        } else {
+                            push(prev, -1)
+                        }
+                        if lo == len(tails) {
+                            push(tails, t)
+                        } else {
+                            tails[lo] = t
+                        }
+                    }
+                    if len(tails) == 0 {
+                        compare_box(ida, idb, &ra, &rb, ca, cb, fd, bd, Box { xoff: xoff, xlim: xlim, yoff: yoff, ylim: ylim, minimal: minimal }, limit)
+                    } else {
+                        // Walk the run from its end, pushing the stretch
+                        // after each anchor.
+                        var t = tails[len(tails) - 1]
+                        var ae = xlim
+                        var be = ylim
+                        while t >= 0 {
+                            let an = anchors[t]
+                            push(stack, Box { xoff: an.a + 1, xlim: ae, yoff: an.b + 1, ylim: be, minimal: minimal })
+                            ae = an.a
+                            be = an.b
+                            t = prev[t]
+                        }
+                        push(stack, Box { xoff: xoff, xlim: ae, yoff: yoff, ylim: be, minimal: minimal })
+                    }
+                }
+            }
+            None => {
+                break
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The comparison of two class sequences
+// ---------------------------------------------------------------------------
+
+// GNU diff's bound on the cost of one midpoint search.
+fn auto_cost_limit(n: i32, m: i32) -> i32 {
+    var diags = (n as i64) + (m as i64) + 3
+    var te = 1
+    while diags != 0 && te < 1073741824 {
+        diags = diags >> 2
+        te = te << 1
+    }
+    return max_i32(4096, te)
+}
+
+// Compares class sequences `ida` and `idb` (classes are 0..ncls) and fills
+// `ca` and `cb` with change flags: `ca[i + 1]` is true when element i of
+// `ida` is deleted, `cb[j + 1]` when element j of `idb` is inserted. Both
+// get a false sentinel at each end.
+fn diff_core(ida: &[i32], idb: &[i32], ncls: i32, opts: &Options, ca: &mut [bool], cb: &mut [bool]) {
+    let n = len(ida)
+    let m = len(idb)
+    for i in 0..n + 2 {
+        push(ca, false)
+    }
+    for j in 0..m + 2 {
+        push(cb, false)
+    }
+    var limit = opts.cost_limit
+    var fd: [i32] = seq_new()
+    var bd: [i32] = seq_new()
+    match opts.algorithm {
+        Patience => {
+            if limit <= 0 {
+                limit = auto_cost_limit(n, m)
+            }
+            for k in 0..n + m + 3 {
+                push(fd, 0)
+                push(bd, 0)
+            }
+            patience_search(ida, idb, ncls, ca, cb, &mut fd, &mut bd, opts.minimal, limit)
+        }
+        Myers => {
+            // The elements that take part in the search, and where each came
+            // from.
+            var xa: [i32] = seq_new()
+            var ra: [i32] = seq_new()
+            var xb: [i32] = seq_new()
+            var rb: [i32] = seq_new()
+            if opts.minimal {
+                for i in 0..n {
+                    push(xa, ida[i])
+                    push(ra, i)
+                }
+                for j in 0..m {
+                    push(xb, idb[j])
+                    push(rb, j)
+                }
+            } else {
+                var count_a: [i32] = seq_new()
+                var count_b: [i32] = seq_new()
+                for k in 0..ncls {
+                    push(count_a, 0)
+                    push(count_b, 0)
+                }
+                for i in 0..n {
+                    count_a[ida[i]] = count_a[ida[i]] + 1
+                }
+                for j in 0..m {
+                    count_b[idb[j]] = count_b[idb[j]] + 1
+                }
+                let marks_a = discard_marks(ida, &count_b)
+                let marks_b = discard_marks(idb, &count_a)
+                for i in 0..n {
+                    if marks_a[i] == 0 {
+                        push(xa, ida[i])
+                        push(ra, i)
+                    } else {
+                        ca[i + 1] = true
+                    }
+                }
+                for j in 0..m {
+                    if marks_b[j] == 0 {
+                        push(xb, idb[j])
+                        push(rb, j)
+                    } else {
+                        cb[j + 1] = true
+                    }
+                }
+            }
+            let xn = len(xa)
+            let xm = len(xb)
+            if limit <= 0 {
+                limit = auto_cost_limit(xn, xm)
+            }
+            for k in 0..xn + xm + 3 {
+                push(fd, 0)
+                push(bd, 0)
+            }
+            compare_box(&xa, &xb, &ra, &rb, ca, cb, &mut fd, &mut bd, Box { xoff: 0, xlim: xn, yoff: 0, ylim: xm, minimal: opts.minimal }, limit)
+        }
+    }
+    shift_changes(ca, cb, ida)
+    shift_changes(cb, ca, idb)
+}
+
+fn region_flag(flags: &[bool], index: i32, count: i32) -> bool {
+    if index < 0 || index >= count {
+        return false
+    }
+    return flags[index + 1]
+}
+
+// Turns change flags for the regions a[skip..skip + ra] and b[skip..skip +
+// rb] into an edit script over the whole sequences of `na` and `nb`
+// elements; everything outside the regions is equal.
+fn build_edits(ca: &[bool], cb: &[bool], na: i32, nb: i32, skip: i32, ra: i32, rb: i32) -> [Edit] {
+    var edits: [Edit] = seq_new()
+    var i = 0
+    var j = 0
+    while i < na || j < nb {
+        let i0 = i
+        let j0 = j
+        while i < na && j < nb && !region_flag(ca, i - skip, ra) && !region_flag(cb, j - skip, rb) {
+            i += 1
+            j += 1
+        }
+        if i > i0 {
+            push(edits, Edit { kind: EditKind::Equal, a_start: i0, a_end: i, b_start: j0, b_end: j })
+        }
+        let i1 = i
+        let j1 = j
+        while i < na && region_flag(ca, i - skip, ra) {
+            i += 1
+        }
+        while j < nb && region_flag(cb, j - skip, rb) {
+            j += 1
+        }
+        if i > i1 && j > j1 {
+            push(edits, Edit { kind: EditKind::Replace, a_start: i1, a_end: i, b_start: j1, b_end: j })
+        } else if i > i1 {
+            push(edits, Edit { kind: EditKind::Delete, a_start: i1, a_end: i, b_start: j1, b_end: j })
+        } else if j > j1 {
+            push(edits, Edit { kind: EditKind::Insert, a_start: i1, a_end: i, b_start: j1, b_end: j })
+        } else if i == i0 {
+            break
+        }
+    }
+    return edits
+}
+
+// The script that deletes all of one sequence and inserts all of the other.
+fn replace_all(n: i32, m: i32) -> [Edit] {
+    var edits: [Edit] = seq_new()
+    if n > 0 && m > 0 {
+        push(edits, Edit { kind: EditKind::Replace, a_start: 0, a_end: n, b_start: 0, b_end: m })
+    } else if n > 0 {
+        push(edits, Edit { kind: EditKind::Delete, a_start: 0, a_end: n, b_start: 0, b_end: 0 })
+    } else if m > 0 {
+        push(edits, Edit { kind: EditKind::Insert, a_start: 0, a_end: 0, b_start: 0, b_end: m })
+    }
+    return edits
+}
+
+fn too_long(n: i32, m: i32) -> bool {
+    return (n as i64) + (m as i64) > 1073741823
+}
+
+// How many leading elements to trim given `common` equal leading (or
+// trailing) elements and the horizon.
+fn trimmed(common: i32, horizon: i32) -> i32 {
+    if horizon <= 0 {
+        return common
+    }
+    if common <= horizon {
+        return 0
+    }
+    return common - horizon
+}
+
+// The whole comparison for class sequences: trims the common ends (keeping
+// the horizon) and runs `diff_core` on the rest.
+fn diff_ids(a: &[i32], b: &[i32], ncls: i32, opts: &Options) -> [Edit] {
+    let n = len(a)
+    let m = len(b)
+    if too_long(n, m) {
+        return replace_all(n, m)
+    }
+    var p = 0
+    while p < n && p < m && a[p] == b[p] {
+        p += 1
+    }
+    let skip = trimmed(p, opts.horizon)
+    var s = 0
+    let lim = min_i32(n, m) - skip
+    while s < lim && a[n - 1 - s] == b[m - 1 - s] {
+        s += 1
+    }
+    let tail = trimmed(s, opts.horizon)
+    var ida: [i32] = seq_new()
+    var idb: [i32] = seq_new()
+    for i in skip..n - tail {
+        push(ida, a[i])
+    }
+    for j in skip..m - tail {
+        push(idb, b[j])
+    }
+    var ca: [bool] = seq_new()
+    var cb: [bool] = seq_new()
+    diff_core(&ida, &idb, ncls, opts, &mut ca, &mut cb)
+    return build_edits(&ca, &cb, n, m, skip, len(ida), len(idb))
+}
+
+// ---------------------------------------------------------------------------
+// Public comparison functions
+// ---------------------------------------------------------------------------
+
+/// The default options: Myers, not minimal, automatic cost limit, horizon 3, nothing ignored.
+pub fn options() -> Options {
+    return Options { algorithm: Algorithm::Myers, minimal: false, cost_limit: 0, horizon: 3, ignore_case: false, ignore_space_change: false, ignore_all_space: false, ignore_eol: false }
+}
+
+/// Compares the pieces `sa` of `a` with the pieces `sb` of `b` (each span is one element; two elements are equal when their bytes are, subject to the `ignore_` options) and returns the edit script. Where a run of changed elements could equally be reported one place up or down (an element added next to an equal one), it is reported as far down as possible, unless that would separate it from a change on the other side, as GNU diff does. Equal elements are found by hashing and confirmed by comparing, so equality is exact. Time O(bytes) to hash plus O((N+M)D) for the search of N and M elements with D differences, bounded by about O((N+M) * cost_limit) unless `minimal`; memory O(N+M). If a span does not lie inside its text, or N+M exceeds 1073741823, the result is the script that replaces everything.
+pub fn diff_spans(a: &[u8], sa: &[Span], b: &[u8], sb: &[Span], opts: &Options) -> [Edit] {
+    let n = len(sa)
+    let m = len(sb)
+    if too_long(n, m) || !spans_valid(sa, len(a)) || !spans_valid(sb, len(b)) {
+        return replace_all(n, m)
+    }
+    // The common beginning and end are found by comparing bytes, whatever
+    // the options say, as GNU diff does.
+    var p = 0
+    while p < n && p < m && key_eq(a, sa[p].start, sa[p].end, b, sb[p].start, sb[p].end, 0) {
+        p += 1
+    }
+    let skip = trimmed(p, opts.horizon)
+    var s = 0
+    let lim = min_i32(n, m) - skip
+    while s < lim && key_eq(a, sa[n - 1 - s].start, sa[n - 1 - s].end, b, sb[m - 1 - s].start, sb[m - 1 - s].end, 0) {
+        s += 1
+    }
+    let tail = trimmed(s, opts.horizon)
+    let mode = key_mode(opts)
+    var it = interner_new((n - skip - tail) + (m - skip - tail))
+    var ida: [i32] = seq_new()
+    var idb: [i32] = seq_new()
+    for i in skip..n - tail {
+        push(ida, intern(&mut it, a, b, b, 0, sa[i].start, sa[i].end, mode))
+    }
+    for j in skip..m - tail {
+        push(idb, intern(&mut it, a, b, b, 1, sb[j].start, sb[j].end, mode))
+    }
+    var ca: [bool] = seq_new()
+    var cb: [bool] = seq_new()
+    diff_core(&ida, &idb, len(it.hash), opts, &mut ca, &mut cb)
+    return build_edits(&ca, &cb, n, m, skip, len(ida), len(idb))
+}
+
+/// Compares two texts line by line: `diff_spans` over the lines of `la` and `lb`, which must come from `split_lines(a)` and `split_lines(b)`. Lines include their terminators, so a last line without a newline differs from the same line with one, and `a\r\n` differs from `a\n`, unless an option says otherwise.
+pub fn diff_lines(a: &[u8], la: &Lines, b: &[u8], lb: &Lines, opts: &Options) -> [Edit] {
+    return diff_spans(a, &la.spans, b, &lb.spans, opts)
+}
+
+/// Compares two sequences of integers. Only the `algorithm`, `minimal`, `cost_limit` and `horizon` options apply. Costs as `diff_spans`.
+pub fn diff_i64(a: &[i64], b: &[i64], opts: &Options) -> [Edit] {
+    let n = len(a)
+    let m = len(b)
+    if too_long(n, m) {
+        return replace_all(n, m)
+    }
+    var p = 0
+    while p < n && p < m && a[p] == b[p] {
+        p += 1
+    }
+    let skip = trimmed(p, opts.horizon)
+    var s = 0
+    let lim = min_i32(n, m) - skip
+    while s < lim && a[n - 1 - s] == b[m - 1 - s] {
+        s += 1
+    }
+    let tail = trimmed(s, opts.horizon)
+    var it = int_interner_new((n - skip - tail) + (m - skip - tail))
+    var ida: [i32] = seq_new()
+    var idb: [i32] = seq_new()
+    for i in skip..n - tail {
+        push(ida, intern_int(&mut it, a[i]))
+    }
+    for j in skip..m - tail {
+        push(idb, intern_int(&mut it, b[j]))
+    }
+    var ca: [bool] = seq_new()
+    var cb: [bool] = seq_new()
+    diff_core(&ida, &idb, len(it.values), opts, &mut ca, &mut cb)
+    return build_edits(&ca, &cb, n, m, skip, len(ida), len(idb))
+}
+
+/// Compares two buffers byte by byte; the edits index bytes. Only `ignore_case` applies among the `ignore_` options. For text that may hold multi-byte characters, compare `split_chars` pieces with `diff_spans` instead. Costs as `diff_spans`.
+pub fn diff_bytes(a: &[u8], b: &[u8], opts: &Options) -> [Edit] {
+    let n = len(a)
+    let m = len(b)
+    if too_long(n, m) {
+        return replace_all(n, m)
+    }
+    let fold = opts.ignore_case
+    var p = 0
+    while p < n && p < m && a[p] == b[p] {
+        p += 1
+    }
+    let skip = trimmed(p, opts.horizon)
+    var s = 0
+    let lim = min_i32(n, m) - skip
+    while s < lim && a[n - 1 - s] == b[m - 1 - s] {
+        s += 1
+    }
+    let tail = trimmed(s, opts.horizon)
+    var ida: [i32] = seq_new()
+    var idb: [i32] = seq_new()
+    for i in skip..n - tail {
+        var c = a[i]
+        if fold {
+            c = std::ascii_lower(c)
+        }
+        push(ida, c as i32)
+    }
+    for j in skip..m - tail {
+        var c = b[j]
+        if fold {
+            c = std::ascii_lower(c)
+        }
+        push(idb, c as i32)
+    }
+    var ca: [bool] = seq_new()
+    var cb: [bool] = seq_new()
+    diff_core(&ida, &idb, 256, opts, &mut ca, &mut cb)
+    return build_edits(&ca, &cb, n, m, skip, len(ida), len(idb))
+}
+
+fn word_class(c: u8) -> i32 {
+    if is_space(c) {
+        return 0
+    }
+    if is_alnum(c) || c == '_' || c >= 128 {
+        return 1
+    }
+    return 2
+}
+
+/// Splits `text` into tokens for word-level comparison: each run of white space is one token, each run of letters, digits, `_` and bytes over 127 (so UTF-8 words stay whole) is one token, and every other byte (punctuation) is a token by itself. The tokens cover the text without gaps. O(n).
+pub fn split_words(text: &[u8]) -> [Span] {
+    var spans: [Span] = seq_new()
+    let n = len(text)
+    var i = 0
+    while i < n {
+        let cls = word_class(text[i])
+        var j = i + 1
+        if cls != 2 {
+            while j < n && word_class(text[j]) == cls {
+                j += 1
+            }
+        }
+        push(spans, Span { start: i, end: j })
+        i = j
+    }
+    return spans
+}
+
+/// Splits `text` into characters for character-level comparison: each well-formed UTF-8 sequence (a lead byte and its continuation bytes) is one span, and any byte that does not start one is a span by itself. The spans cover the text without gaps. O(n).
+pub fn split_chars(text: &[u8]) -> [Span] {
+    var spans: [Span] = seq_new()
+    let n = len(text)
+    var i = 0
+    while i < n {
+        let c = text[i]
+        var want = 1
+        if c >= 194 && c <= 223 {
+            want = 2
+        } else if c >= 224 && c <= 239 {
+            want = 3
+        } else if c >= 240 && c <= 244 {
+            want = 4
+        }
+        var j = i + 1
+        while j < n && j < i + want && text[j] >= 128 && text[j] <= 191 {
+            j += 1
+        }
+        if j != i + want {
+            j = i + 1
+        }
+        push(spans, Span { start: i, end: j })
+        i = j
+    }
+    return spans
+}
+
+/// Compares two texts (usually two versions of one line) token by token, with the tokens of `split_words`. Returns the tokens and the edit script over them; `changed_ranges` turns that into byte ranges to highlight.
+pub fn diff_words(a: &[u8], b: &[u8], opts: &Options) -> WordDiff {
+    let wa = split_words(a)
+    let wb = split_words(b)
+    let edits = diff_spans(a, &wa, b, &wb, opts)
+    return WordDiff { a_words: wa, b_words: wb, edits: edits }
+}
+
+/// The byte ranges an edit script changes on one side: for `new_side` false, the ranges of the first text that are deleted or replaced; for true, the ranges of the second text that are inserted or replace something. `spans` are that side's pieces (lines, words or characters). Ranges come in order and neighbours that touch are joined. Edits that do not fit `spans` are skipped.
+pub fn changed_ranges(edits: &[Edit], spans: &[Span], new_side: bool) -> [Span] {
+    var out: [Span] = seq_new()
+    let n = len(spans)
+    for e in edits {
+        if is_equal_kind(e.kind) {
+            continue
+        }
+        var lo = e.a_start
+        var hi = e.a_end
+        if new_side {
+            lo = e.b_start
+            hi = e.b_end
+        }
+        if lo < 0 || hi > n || lo >= hi {
+            continue
+        }
+        let start = spans[lo].start
+        let end = spans[hi - 1].end
+        let k = len(out)
+        if k > 0 && out[k - 1].end == start {
+            out[k - 1].end = end
+        } else {
+            push(out, Span { start: start, end: end })
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Edit scripts
+// ---------------------------------------------------------------------------
+
+/// Counts the elements an edit script matches, deletes and inserts. O(edits).
+pub fn stats(edits: &[Edit]) -> Stats {
+    var st = Stats { equal: 0, deleted: 0, inserted: 0 }
+    for e in edits {
+        if is_equal_kind(e.kind) {
+            st.equal += max_i32(e.a_end - e.a_start, 0)
+        } else {
+            st.deleted += max_i32(e.a_end - e.a_start, 0)
+            st.inserted += max_i32(e.b_end - e.b_start, 0)
+        }
+    }
+    return st
+}
+
+/// The number of deletions plus insertions in an edit script: the edit distance when the script is a shortest one.
+pub fn edit_distance(edits: &[Edit]) -> i32 {
+    let st = stats(edits)
+    return st.deleted + st.inserted
+}
+
+/// How alike the two sequences are according to an edit script: twice the matched elements over the total number of elements, from 0.0 (nothing in common) to 1.0 (equal). Two empty sequences give 1.0.
+pub fn similarity(edits: &[Edit]) -> f64 {
+    let st = stats(edits)
+    let total = 2.0 * (st.equal as f64) + (st.deleted as f64) + (st.inserted as f64)
+    if total == 0.0 {
+        return 1.0
+    }
+    return 2.0 * (st.equal as f64) / total
+}
+
+/// The script that turns the second sequence back into the first: every edit with its sides exchanged, `Delete` and `Insert` swapped.
+pub fn invert_edits(edits: &[Edit]) -> [Edit] {
+    var out: [Edit] = seq_new()
+    for e in edits {
+        var kind = e.kind
+        match e.kind {
+            Delete => { kind = EditKind::Insert }
+            Insert => { kind = EditKind::Delete }
+            _ => { }
+        }
+        push(out, Edit { kind: kind, a_start: e.b_start, a_end: e.b_end, b_start: e.a_start, b_end: e.a_end })
+    }
+    return out
+}
+
+/// Rebuilds the second text from the first and an edit script over their lines: `Equal` ranges are copied from `a`, inserted and replacing ranges from `b`. With a script from `diff_lines(a, la, b, lb, ...)` and no `ignore_` option the result is exactly `b`. Ranges outside the lines are clipped. O(output).
+pub fn apply_edits(a: &[u8], la: &Lines, b: &[u8], lb: &Lines, edits: &[Edit], out: &mut bytes) {
+    let na = len(la.spans)
+    let nb = len(lb.spans)
+    for e in edits {
+        if is_equal_kind(e.kind) {
+            let lo = clamp_i32(e.a_start, 0, na)
+            let hi = clamp_i32(e.a_end, lo, na)
+            if lo < hi {
+                append_range(a, la.spans[lo].start, la.spans[hi - 1].end, out)
+            }
+        } else {
+            let lo = clamp_i32(e.b_start, 0, nb)
+            let hi = clamp_i32(e.b_end, lo, nb)
+            if lo < hi {
+                append_range(b, lb.spans[lo].start, lb.spans[hi - 1].end, out)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hunks and output
+// ---------------------------------------------------------------------------
+
+/// Groups the changes of an edit script into hunks with up to `context` unchanged lines before and after (negative means 0). Two changes with `2 * context` or fewer unchanged lines between them share a hunk, as in `diff -U`. A script without changes gives no hunks. The script must be in order, as this module returns it. O(edits).
+pub fn hunks(edits: &[Edit], context: i32) -> [Hunk] {
+    var out: [Hunk] = seq_new()
+    let ne = len(edits)
+    if ne == 0 {
+        return out
+    }
+    let c = clamp_i32(context, 0, 536870911)
+    let na = edits[ne - 1].a_end
+    var open = false
+    var first = 0
+    var last = 0
+    for k in 0..ne + 1 {
+        var close = false
+        var is_change = false
+        if k == ne {
+            close = open
+        } else if !is_equal_kind(edits[k].kind) {
+            is_change = true
+            if open && (edits[k].a_start as i64) - (edits[last].a_end as i64) > 2 * (c as i64) {
+                close = true
+            }
+        }
+        if close {
+            let f = edits[first]
+            let l = edits[last]
+            let a_start = max_i32(f.a_start - c, 0)
+            let a_end = min_i32(l.a_end + c, max_i32(na, l.a_end))
+            push(out, Hunk { a_start: a_start, a_end: a_end, b_start: f.b_start - (f.a_start - a_start), b_end: l.b_end + (a_end - l.a_end), edit_start: first, edit_end: last + 1 })
+            open = false
+        }
+        if is_change {
+            if !open {
+                open = true
+                first = k
+            }
+            last = k
+        }
+    }
+    return out
+}
+
+// Appends one line of diff output: the marker, the line, and the notice when
+// the line has no newline.
+fn emit_line(marker: &str, text: &[u8], sp: Span, out: &mut bytes) {
+    std::append_str(out, marker)
+    append_range(text, sp.start, sp.end, out)
+    let n = len(out)
+    if n == 0 || out[n - 1] != '\n' {
+        std::append_str(out, "\n\\ No newline at end of file\n")
+    }
+}
+
+// A unified-format range for lines start..end (from 0).
+fn append_unified_range(start: i32, end: i32, out: &mut bytes) {
+    let count = end - start
+    if count == 0 {
+        std::append_i64_decimal(out, start as i64)
+        std::append_str(out, ",0")
+    } else if count == 1 {
+        std::append_i64_decimal(out, (start as i64) + 1)
+    } else {
+        std::append_i64_decimal(out, (start as i64) + 1)
+        push(out, ',')
+        std::append_i64_decimal(out, count as i64)
+    }
+}
+
+/// Appends the two header lines of a unified diff: `--- old_label` and `+++ new_label`. `diff -u` writes a file name, a tab and a time stamp as each label; git writes `a/name` and `b/name`.
+pub fn append_file_header(old_label: &[u8], new_label: &[u8], out: &mut bytes) {
+    std::append_str(out, "--- ")
+    std::append_bytes(out, old_label)
+    std::append_str(out, "\n+++ ")
+    std::append_bytes(out, new_label)
+    push(out, '\n')
+}
+
+/// Appends the hunks of a unified diff (no file header) for an edit script over the lines of `a` and `b`, with `context` lines of context: the `@@ -l,s +l,s @@` lines in the forms `diff -u` uses (`l,0` with the line before for an empty range, `l` alone for one line) and each line with a space, `-` or `+` in front; a line without a newline is followed by `\ No newline at end of file`. Context is taken from `a`. Appends nothing when the script has no changes. Line ranges outside the texts are clipped. O(output).
+pub fn render_unified(a: &[u8], la: &Lines, b: &[u8], lb: &Lines, edits: &[Edit], context: i32, out: &mut bytes) {
+    let hs = hunks(edits, context)
+    let na = len(la.spans)
+    let nb = len(lb.spans)
+    for h in &hs {
+        std::append_str(out, "@@ -")
+        append_unified_range(h.a_start, h.a_end, out)
+        std::append_str(out, " +")
+        append_unified_range(h.b_start, h.b_end, out)
+        std::append_str(out, " @@\n")
+        var pos = h.a_start
+        for k in h.edit_start..h.edit_end {
+            let e = edits[k]
+            if is_equal_kind(e.kind) {
+                continue
+            }
+            for i in clamp_i32(pos, 0, na)..clamp_i32(e.a_start, 0, na) {
+                emit_line(" ", a, la.spans[i], out)
+            }
+            for i in clamp_i32(e.a_start, 0, na)..clamp_i32(e.a_end, 0, na) {
+                emit_line("-", a, la.spans[i], out)
+            }
+            for j in clamp_i32(e.b_start, 0, nb)..clamp_i32(e.b_end, 0, nb) {
+                emit_line("+", b, lb.spans[j], out)
+            }
+            pos = e.a_end
+        }
+        for i in clamp_i32(pos, 0, na)..clamp_i32(h.a_end, 0, na) {
+            emit_line(" ", a, la.spans[i], out)
+        }
+    }
+}
+
+/// Compares `a` and `b` by lines and, if they differ, appends a complete unified diff: the file header with the two labels, then the hunks with `context` lines of context. Returns true when there were differences (false appends nothing). `opts.horizon` is replaced by `context`, which makes the output byte for byte that of `diff -U context` with `--label`. Costs as `diff_spans`.
+pub fn unified_diff(a: &[u8], b: &[u8], old_label: &[u8], new_label: &[u8], context: i32, opts: &Options, out: &mut bytes) -> bool {
+    let la = split_lines(a)
+    let lb = split_lines(b)
+    let c = max_i32(context, 0)
+    let o = Options { algorithm: opts.algorithm, minimal: opts.minimal, cost_limit: opts.cost_limit, horizon: c, ignore_case: opts.ignore_case, ignore_space_change: opts.ignore_space_change, ignore_all_space: opts.ignore_all_space, ignore_eol: opts.ignore_eol }
+    let edits = diff_lines(a, &la, b, &lb, &o)
+    if edit_distance(&edits) == 0 {
+        return false
+    }
+    append_file_header(old_label, new_label, out)
+    render_unified(a, &la, b, &lb, &edits, c, out)
+    return true
+}
+
+// A normal-format range for lines start..end (from 0): the line before for
+// an empty range, one number for one line, `first,last` otherwise.
+fn append_normal_range(start: i32, end: i32, out: &mut bytes) {
+    if end - start <= 1 {
+        if end == start {
+            std::append_i64_decimal(out, start as i64)
+        } else {
+            std::append_i64_decimal(out, (start as i64) + 1)
+        }
+    } else {
+        std::append_i64_decimal(out, (start as i64) + 1)
+        push(out, ',')
+        std::append_i64_decimal(out, end as i64)
+    }
+}
+
+/// Appends the edit script in the "normal" format of plain `diff`: for each change a line such as `3d2`, `4a5,6` or `7,8c7`, then the old lines after `< `, a `---` line when there are both, and the new lines after `> `. Appends nothing when the script has no changes. O(output).
+pub fn render_normal(a: &[u8], la: &Lines, b: &[u8], lb: &Lines, edits: &[Edit], out: &mut bytes) {
+    let na = len(la.spans)
+    let nb = len(lb.spans)
+    for e in edits {
+        var letter: u8 = 'c'
+        match e.kind {
+            Equal => { continue }
+            Delete => { letter = 'd' }
+            Insert => { letter = 'a' }
+            Replace => { }
+        }
+        append_normal_range(e.a_start, e.a_end, out)
+        push(out, letter)
+        append_normal_range(e.b_start, e.b_end, out)
+        push(out, '\n')
+        for i in clamp_i32(e.a_start, 0, na)..clamp_i32(e.a_end, 0, na) {
+            emit_line("< ", a, la.spans[i], out)
+        }
+        if e.a_end > e.a_start && e.b_end > e.b_start {
+            std::append_str(out, "---\n")
+        }
+        for j in clamp_i32(e.b_start, 0, nb)..clamp_i32(e.b_end, 0, nb) {
+            emit_line("> ", b, lb.spans[j], out)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing patches
+// ---------------------------------------------------------------------------
+
+fn starts_at(text: &[u8], start: i32, end: i32, prefix: &str) -> bool {
+    return std::bytes_starts_with_str(text[start:end], prefix)
+}
+
+// Reads a decimal number at `*pos`, stopping at `end` or the first other
+// byte. Returns -1 when there is no digit or the value exceeds 2147483647.
+fn read_number(text: &[u8], pos: &mut i32, end: i32) -> i32 {
+    var p = *pos
+    var v: i64 = 0
+    var digits = 0
+    while p < end && text[p] >= '0' && text[p] <= '9' {
+        if v <= 2147483647 {
+            v = v * 10 + ((text[p] - '0') as i64)
+        }
+        digits += 1
+        p += 1
+    }
+    *pos = p
+    if digits == 0 || v > 2147483647 {
+        return -1
+    }
+    return v as i32
+}
+
+// Reads a file name at text[start..end] into `out`: a C-quoted string as git
+// writes one (`"` first), or plain text up to a tab or the end. Returns the
+// position after the name, or -1 for a malformed quoted name.
+fn read_name(text: &[u8], start: i32, end: i32, out: &mut bytes) -> i32 {
+    if start < end && text[start] == '"' {
+        var p = start + 1
+        while p < end {
+            let c = text[p]
+            if c == '"' {
+                return p + 1
+            }
+            if c != '\\' {
+                push(out, c)
+                p += 1
+                continue
+            }
+            p += 1
+            if p >= end {
+                return -1
+            }
+            let e = text[p]
+            if e >= '0' && e <= '7' {
+                var v = 0
+                var digits = 0
+                while p < end && digits < 3 && text[p] >= '0' && text[p] <= '7' {
+                    v = v * 8 + ((text[p] - '0') as i32)
+                    digits += 1
+                    p += 1
+                }
+                if v > 255 {
+                    return -1
+                }
+                push(out, v as u8)
+                continue
+            }
+            if e == 'a' {
+                push(out, 7)
+            } else if e == 'b' {
+                push(out, 8)
+            } else if e == 't' {
+                push(out, 9)
+            } else if e == 'n' {
+                push(out, 10)
+            } else if e == 'v' {
+                push(out, 11)
+            } else if e == 'f' {
+                push(out, 12)
+            } else if e == 'r' {
+                push(out, 13)
+            } else if e == '"' || e == '\\' {
+                push(out, e)
+            } else {
+                return -1
+            }
+            p += 1
+        }
+        return -1
+    }
+    var p = start
+    while p < end && text[p] != '\t' {
+        push(out, text[p])
+        p += 1
+    }
+    return p
+}
+
+fn set_bytes(dst: &mut bytes, src: &[u8]) {
+    while len(dst) > 0 {
+        let x = pop(dst)
+    }
+    std::append_bytes(dst, src)
+}
+
+// The name after its first path component (`a/x/y` gives `x/y`), or the
+// whole name when it has no `/`.
+fn after_first_component(name: &[u8], out: &mut bytes) {
+    let n = len(name)
+    var p = 0
+    while p < n && name[p] != '/' {
+        p += 1
+    }
+    if p >= n {
+        std::append_bytes(out, name)
+    } else {
+        std::append_byte_slice(out, name[p + 1:n])
+    }
+}
+
+// Reads the two names of a `diff --git` line (text[start..end] is what
+// follows `diff --git `). Quoted names are unquoted. Two plain names are
+// told apart by finding the space where both halves, without their first
+// path component, are the same name. Returns false when that fails.
+fn read_git_names(text: &[u8], start: i32, end: i32, old_name: &mut bytes, new_name: &mut bytes) -> bool {
+    if start < end && text[start] == '"' {
+        let p = read_name(text, start, end, old_name)
+        if p < 0 || p >= end || text[p] != ' ' {
+            return false
+        }
+        if p + 1 < end && text[p + 1] == '"' {
+            return read_name(text, p + 1, end, new_name) == end
+        }
+        std::append_byte_slice(new_name, text[p + 1:end])
+        return true
+    }
+    if end > start && text[end - 1] == '"' {
+        // A plain name, then a quoted one.
+        var q = start
+        while q < end && !(text[q] == ' ' && q + 1 < end && text[q + 1] == '"') {
+            q += 1
+        }
+        if q >= end {
+            return false
+        }
+        std::append_byte_slice(old_name, text[start:q])
+        return read_name(text, q + 1, end, new_name) == end
+    }
+    for i in start..end {
+        if text[i] != ' ' {
+            continue
+        }
+        var left: bytes = seq_new()
+        var right: bytes = seq_new()
+        after_first_component(text[start:i], &mut left)
+        after_first_component(text[i + 1:end], &mut right)
+        if len(left) > 0 && std::bytes_eq(&left, &right) {
+            std::append_byte_slice(old_name, text[start:i])
+            std::append_byte_slice(new_name, text[i + 1:end])
+            return true
+        }
+    }
+    return false
+}
+
+// An octal file mode at text[start..end], or -1.
+fn read_mode(text: &[u8], start: i32, end: i32) -> i32 {
+    var v = 0
+    var p = start
+    while p < end && text[p] >= '0' && text[p] <= '7' {
+        if v > 2097151 {
+            return -1
+        }
+        v = v * 8 + ((text[p] - '0') as i32)
+        p += 1
+    }
+    if p == start {
+        return -1
+    }
+    return v
+}
+
+fn new_file_patch(line: i32, hunk_start: i32) -> FilePatch {
+    return FilePatch { old_name: seq_new(), new_name: seq_new(), hunk_start: hunk_start, hunk_end: hunk_start, header_line: line, old_mode: -1, new_mode: -1, is_new: false, is_delete: false, is_rename: false, is_copy: false, is_binary: false }
+}
+
+fn parse_error(kind: ParseErrorKind, line: i32) -> ParseError {
+    return ParseError { kind: kind, line: line }
+}
+
+// Reads the name in an extended git header line into one of a file's names.
+fn read_header_name(text: &[u8], start: i32, end: i32, line: i32, dst: &mut bytes) -> Result<bool, ParseError> {
+    var name: bytes = seq_new()
+    if read_name(text, start, end, &mut name) < 0 {
+        return Result::Err(parse_error(ParseErrorKind::BadFileName, line))
+    }
+    set_bytes(dst, &name)
+    return Result::Ok(true)
+}
+
+/// Parses a patch in unified format: one or more files, each a `---` line directly followed by a `+++` line and then hunks. Understood and recorded: git's `diff --git` line and the `old mode`, `new mode`, `new file mode`, `deleted file mode`, `rename from/to`, `copy from/to` and binary-patch lines after it (a file may then have no hunks at all); quoted names with git's C-style escapes (`\"`, `\\`, `\a \b \f \n \r \t \v` and octal `\NNN`); a time stamp after a tab on the `---`/`+++` lines; hunks without any file header (they form a file with empty names); an empty line inside a hunk, taken as an empty context line; and `\ No newline at end of file`. Other lines outside hunks (`index`, commit messages, `Only in` lines) are skipped. Not understood: context diffs, combined (`@@@`) diffs, and the content of binary patches. Hunk lines are counted by the header, so text that looks like a header inside a hunk is data. O(n).
+pub fn parse_patch(text: &[u8]) -> Result<Patch, ParseError> {
+    let pl = split_lines(text)
+    let n = len(pl.spans)
+    var files: [FilePatch] = seq_new()
+    var hunks: [PatchHunk] = seq_new()
+    var lines: [PatchLine] = seq_new()
+    // True while the current file may still take header lines: it came from
+    // a `diff --git` line and has had no `---` line and no hunk yet.
+    var in_git_header = false
+    var i = 0
+    while i < n {
+        let ls = pl.spans[i].start
+        var le = pl.spans[i].end
+        if le > ls && text[le - 1] == '\n' {
+            le -= 1
+        }
+        if starts_at(text, ls, le, "diff --git ") {
+            var f = new_file_patch(i + 1, len(hunks))
+            var old_name: bytes = seq_new()
+            var new_name: bytes = seq_new()
+            if read_git_names(text, ls + 11, le, &mut old_name, &mut new_name) {
+                set_bytes(&mut f.old_name, &old_name)
+                set_bytes(&mut f.new_name, &new_name)
+            }
+            push(files, f)
+            in_git_header = true
+            i += 1
+            continue
+        }
+        if in_git_header {
+            let k = len(files) - 1
+            var known = true
+            if starts_at(text, ls, le, "old mode ") {
+                files[k].old_mode = read_mode(text, ls + 9, le)
+            } else if starts_at(text, ls, le, "new mode ") {
+                files[k].new_mode = read_mode(text, ls + 9, le)
+            } else if starts_at(text, ls, le, "new file mode ") {
+                files[k].new_mode = read_mode(text, ls + 14, le)
+                files[k].is_new = true
+            } else if starts_at(text, ls, le, "deleted file mode ") {
+                files[k].old_mode = read_mode(text, ls + 18, le)
+                files[k].is_delete = true
+            } else if starts_at(text, ls, le, "rename from ") {
+                files[k].is_rename = true
+                let f = &mut files[k]
+                let ok = read_header_name(text, ls + 12, le, i + 1, &mut f.old_name)?
+            } else if starts_at(text, ls, le, "rename to ") {
+                files[k].is_rename = true
+                let f = &mut files[k]
+                let ok = read_header_name(text, ls + 10, le, i + 1, &mut f.new_name)?
+            } else if starts_at(text, ls, le, "copy from ") {
+                files[k].is_copy = true
+                let f = &mut files[k]
+                let ok = read_header_name(text, ls + 10, le, i + 1, &mut f.old_name)?
+            } else if starts_at(text, ls, le, "copy to ") {
+                files[k].is_copy = true
+                let f = &mut files[k]
+                let ok = read_header_name(text, ls + 8, le, i + 1, &mut f.new_name)?
+            } else if starts_at(text, ls, le, "Binary files ") || starts_at(text, ls, le, "GIT binary patch") {
+                files[k].is_binary = true
+            } else {
+                known = false
+            }
+            if known {
+                i += 1
+                continue
+            }
+        }
+        if starts_at(text, ls, le, "--- ") && i + 1 < n {
+            let ns = pl.spans[i + 1].start
+            var ne = pl.spans[i + 1].end
+            if ne > ns && text[ne - 1] == '\n' {
+                ne -= 1
+            }
+            if starts_at(text, ns, ne, "+++ ") {
+                var old_name: bytes = seq_new()
+                var new_name: bytes = seq_new()
+                if read_name(text, ls + 4, le, &mut old_name) < 0 {
+                    return Result::Err(parse_error(ParseErrorKind::BadFileName, i + 1))
+                }
+                if read_name(text, ns + 4, ne, &mut new_name) < 0 {
+                    return Result::Err(parse_error(ParseErrorKind::BadFileName, i + 2))
+                }
+                if !in_git_header {
+                    push(files, new_file_patch(i + 1, len(hunks)))
+                }
+                let k = len(files) - 1
+                if std::bytes_eq_str(&old_name, "/dev/null") {
+                    files[k].is_new = true
+                }
+                if std::bytes_eq_str(&new_name, "/dev/null") {
+                    files[k].is_delete = true
+                }
+                {
+                    let f = &mut files[k]
+                    set_bytes(&mut f.old_name, &old_name)
+                    set_bytes(&mut f.new_name, &new_name)
+                }
+                in_git_header = false
+                i += 2
+                continue
+            }
+        }
+        if !starts_at(text, ls, le, "@@ -") {
+            i += 1
+            continue
+        }
+        // A hunk header: @@ -N[,N] +N[,N] @@[ section]
+        let header_line = i + 1
+        var p = ls + 4
+        let old_start = read_number(text, &mut p, le)
+        var old_count = 1
+        if old_start >= 0 && p < le && text[p] == ',' {
+            p += 1
+            old_count = read_number(text, &mut p, le)
+        }
+        var new_start = -1
+        var new_count = 1
+        if old_start >= 0 && old_count >= 0 && p + 1 < le && text[p] == ' ' && text[p + 1] == '+' {
+            p += 2
+            new_start = read_number(text, &mut p, le)
+            if new_start >= 0 && p < le && text[p] == ',' {
+                p += 1
+                new_count = read_number(text, &mut p, le)
+            }
+        }
+        if new_start < 0 || new_count < 0 || !starts_at(text, p, le, " @@") {
+            return Result::Err(parse_error(ParseErrorKind::BadHunkHeader, header_line))
+        }
+        p += 3
+        if p < le && text[p] == ' ' {
+            p += 1
+        }
+        if len(files) == 0 {
+            push(files, new_file_patch(header_line, len(hunks)))
+        }
+        in_git_header = false
+        let line_start = len(lines)
+        var want_old = old_count
+        var want_new = new_count
+        i += 1
+        while want_old > 0 || want_new > 0 {
+            if i >= n {
+                return Result::Err(parse_error(ParseErrorKind::TruncatedHunk, n + 1))
+            }
+            let bs = pl.spans[i].start
+            var be = pl.spans[i].end
+            if be > bs && text[be - 1] == '\n' {
+                be -= 1
+            }
+            var marker: u8 = ' '
+            var cs = bs
+            if be > bs {
+                marker = text[bs]
+                cs = bs + 1
+            }
+            if marker == '\\' {
+                let k = len(lines)
+                if k == line_start {
+                    return Result::Err(parse_error(ParseErrorKind::StrayNoNewline, i + 1))
+                }
+                lines[k - 1].no_newline = true
+            } else if marker == ' ' && want_old > 0 && want_new > 0 {
+                push(lines, PatchLine { kind: PatchLineKind::Context, start: cs, end: be, no_newline: false })
+                want_old -= 1
+                want_new -= 1
+            } else if marker == '-' && want_old > 0 {
+                push(lines, PatchLine { kind: PatchLineKind::Removed, start: cs, end: be, no_newline: false })
+                want_old -= 1
+            } else if marker == '+' && want_new > 0 {
+                push(lines, PatchLine { kind: PatchLineKind::Added, start: cs, end: be, no_newline: false })
+                want_new -= 1
+            } else {
+                return Result::Err(parse_error(ParseErrorKind::BadHunkLine, i + 1))
+            }
+            i += 1
+        }
+        // A "no newline" notice may follow the last counted line.
+        if i < n && len(lines) > line_start {
+            let bs = pl.spans[i].start
+            if text[bs] == '\\' {
+                lines[len(lines) - 1].no_newline = true
+                i += 1
+            }
+        }
+        push(hunks, PatchHunk { old_start: old_start, old_count: old_count, new_start: new_start, new_count: new_count, line_start: line_start, line_end: len(lines), header_line: header_line, section: Span { start: p, end: max_i32(p, le) } })
+        files[len(files) - 1].hunk_end = len(hunks)
+    }
+    return Result::Ok(Patch { files: files, hunks: hunks, lines: lines })
+}
+
+/// Appends a one-line English description of a parse error, such as `line 12: malformed hunk header`, without a newline.
+pub fn append_parse_error(e: ParseError, out: &mut bytes) {
+    std::append_str(out, "line ")
+    std::append_i64_decimal(out, e.line as i64)
+    match e.kind {
+        BadHunkHeader => { std::append_str(out, ": malformed hunk header") }
+        BadHunkLine => { std::append_str(out, ": unexpected line in hunk") }
+        TruncatedHunk => { std::append_str(out, ": patch ends in the middle of a hunk") }
+        StrayNoNewline => { std::append_str(out, ": \"no newline\" notice without a line before it") }
+        BadFileName => { std::append_str(out, ": malformed quoted file name") }
+    }
+}
+
+/// Appends `name` without its first `count` path components, as `patch -p count` strips them (`a/src/x.c` with 1 gives `src/x.c`). Returns false, appending nothing, when the name has fewer components than that or `count` is negative.
+pub fn strip_path(name: &[u8], count: i32, out: &mut bytes) -> bool {
+    if count < 0 {
+        return false
+    }
+    let n = len(name)
+    var p = 0
+    for k in 0..count {
+        while p < n && name[p] != '/' {
+            p += 1
+        }
+        if p >= n {
+            return false
+        }
+        while p < n && name[p] == '/' {
+            p += 1
+        }
+    }
+    std::append_byte_slice(out, name[p:n])
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Applying patches (after GNU patch)
+// ---------------------------------------------------------------------------
+
+fn is_context(k: PatchLineKind) -> bool {
+    match k {
+        Context => { return true }
+        _ => { return false }
+    }
+}
+
+// Whether a hunk line belongs to the side being looked for in the file: the
+// old side normally, the new side when the patch is reversed.
+fn on_old_side(k: PatchLineKind, reverse: bool) -> bool {
+    match k {
+        Context => { return true }
+        Removed => { return !reverse }
+        Added => { return reverse }
+    }
+}
+
+// Whether line `line` (from 1) of the text is exactly the patch line.
+fn line_matches(text: &[u8], tl: &Lines, line: i32, ptext: &[u8], pl: PatchLine) -> bool {
+    if line < 1 || line > len(tl.spans) {
+        return false
+    }
+    let sp = tl.spans[line - 1]
+    let pn = len(ptext)
+    let ps = clamp_i32(pl.start, 0, pn)
+    let pe = clamp_i32(pl.end, ps, pn)
+    var want = pe - ps
+    if !pl.no_newline {
+        want += 1
+    }
+    if sp.end - sp.start != want {
+        return false
+    }
+    if !pl.no_newline {
+        if text[sp.end - 1] != '\n' {
+            return false
+        }
+        return std::bytes_eq(text[sp.start:sp.end - 1], ptext[ps:pe])
+    }
+    return std::bytes_eq(text[sp.start:sp.end], ptext[ps:pe])
+}
+
+// Whether the pattern (hunk lines `pat`), less `prefix_fuzz` lines at its
+// start and `suffix_fuzz` at its end, matches the text with its first line
+// at line `at`.
+fn pattern_matches(text: &[u8], tl: &Lines, ptext: &[u8], plines: &[PatchLine], pat: &[i32], at: i32, prefix_fuzz: i32, suffix_fuzz: i32) -> bool {
+    let count = len(pat) - suffix_fuzz
+    for k in prefix_fuzz..count {
+        if !line_matches(text, tl, at + k, ptext, plines[pat[k]]) {
+            return false
+        }
+    }
+    return true
+}
+
+// Where a hunk goes.
+struct Target {
+    first: i32,
+    prefix_context: i32,
+    suffix_context: i32,
+    frozen: i32,
+    max_offset: i32,
+}
+
+// Finds the line (from 1) where the pattern fits, trying the expected place
+// `guess` first and then one line further away at a time, later lines before
+// earlier ones, never before line `t.frozen + 1`. While no context is
+// disregarded (fuzz 0), a hunk with less context before than after belongs
+// at the start of the file and one with less after than before at its end,
+// and they are only tried there. Returns 0 when there is no place.
+fn locate(text: &[u8], tl: &Lines, ptext: &[u8], plines: &[PatchLine], pat: &[i32], guess: i32, t: Target, fuzz: i32) -> i32 {
+    let input = len(tl.spans)
+    let count = len(pat)
+    if count == 0 {
+        // Nothing to find: the new lines go in at the expected place (at
+        // the end, if that is past the end).
+        if guess < t.frozen + 1 {
+            return 0
+        }
+        return guess
+    }
+    let context = max_i32(t.prefix_context, t.suffix_context)
+    var prefix_fuzz = fuzz + t.prefix_context - context
+    let suffix_fuzz = fuzz + t.suffix_context - context
+    let max_where = input - (count - max_i32(suffix_fuzz, 0)) + 1
+    let min_where = t.frozen + 1
+    let max_pos = max_where - guess
+    var max_neg = guess - min_where
+    var max_off = max_i32(max_pos, max_neg)
+    if t.max_offset >= 0 {
+        max_off = min_i32(max_off, t.max_offset)
+    }
+    if guess <= max_neg {
+        max_neg = guess - 1
+    }
+    if prefix_fuzz < 0 && t.first <= 1 {
+        let offset = 1 - guess
+        let dist = max_i32(offset, 0 - offset)
+        if t.frozen <= t.prefix_context && offset <= max_pos && dist <= max_off && pattern_matches(text, tl, ptext, plines, pat, 1, 0, suffix_fuzz) {
+            return 1
+        }
+        return 0
+    }
+    if prefix_fuzz < 0 {
+        prefix_fuzz = 0
+    }
+    if suffix_fuzz < 0 {
+        let at = input - count + 1
+        let offset = guess - at
+        let dist = max_i32(offset, 0 - offset)
+        if at >= min_where && offset <= max_neg && dist <= max_off && pattern_matches(text, tl, ptext, plines, pat, at, prefix_fuzz, 0) {
+            return at
+        }
+        return 0
+    }
+    // An expected place past the last possible one is as good as that one.
+    var min_off = 0
+    if max_pos < 0 {
+        min_off = guess - max_where
+    }
+    for offset in min_off..max_off + 1 {
+        if offset <= max_pos && guess + offset >= min_where && pattern_matches(text, tl, ptext, plines, pat, guess + offset, prefix_fuzz, suffix_fuzz) {
+            return guess + offset
+        }
+        if offset > 0 && offset <= max_neg && pattern_matches(text, tl, ptext, plines, pat, guess - offset, prefix_fuzz, suffix_fuzz) {
+            return guess - offset
+        }
+    }
+    return 0
+}
+
+// Before more is written to the output that started at `base`: if what is
+// there ends in a line without a newline, gives it one, so that two lines
+// are never joined.
+fn end_open_line(base: i32, out: &mut bytes) {
+    let n = len(out)
+    if n > base && out[n - 1] != '\n' {
+        push(out, '\n')
+    }
+}
+
+// Copies lines frozen + 1 ..= upto of the text and returns the new count of
+// lines dealt with.
+fn copy_lines(text: &[u8], tl: &Lines, frozen: i32, upto: i32, base: i32, out: &mut bytes) -> i32 {
+    let last = min_i32(upto, len(tl.spans))
+    if last <= frozen {
+        return frozen
+    }
+    end_open_line(base, out)
+    append_range(text, tl.spans[frozen].start, tl.spans[last - 1].end, out)
+    return last
+}
+
+/// The default way to apply: fuzz 2, any offset, not reversed, detecting hunks already applied. This is `patch`'s behaviour.
+pub fn apply_options() -> ApplyOptions {
+    return ApplyOptions { fuzz: 2, max_offset: -1, reverse: false, detect_applied: true }
+}
+
+/// Applies the hunks of `patch.files[file]` to `text`, appending the result to `out`; `patch_text` is the buffer `patch` was parsed from. Hunks are placed in order, each after the one before. A hunk is first tried where its header says (shifted by how far the previous hunk had to move), then at growing distances either way; if it fits nowhere, the same is tried disregarding one, then two (up to `opts.fuzz`, and never more than the hunk has) context lines at both ends. Without fuzz, a hunk with fewer context lines before its changes than after is only tried at the start of the text, and one with fewer after than before only at its end. The hunk's context lines are not written: the text's own lines are kept. A line without a newline that ends up before another line is given one, so lines are never joined (GNU patch joins them in one rare case, lines added under fuzz after an unterminated last line; otherwise results are those of `patch -f`). A hunk that fits nowhere is `Rejected` and the text there is left alone, so `out` always holds the whole text with the other hunks applied; the report says what happened to each hunk. For exact application set `fuzz` and `max_offset` to 0 and check `rejected == 0`. A `file` out of range applies nothing and copies the text. Time O(text + patch) when hunks fit in place; a hunk that must be searched for costs up to O(lines of text * lines of hunk) per fuzz level.
+pub fn apply_patch(text: &[u8], patch_text: &[u8], patch: &Patch, file: i32, opts: &ApplyOptions, out: &mut bytes) -> ApplyReport {
+    let tl = split_lines(text)
+    let input = len(tl.spans)
+    var report = ApplyReport { hunks: seq_new(), applied: 0, already_applied: 0, rejected: 0 }
+    let base = len(out)
+    // Lines of the text dealt with so far, how far the last hunk was from
+    // its stated place, and how many lines the hunks so far have added.
+    var frozen = 0
+    var in_offset = 0
+    var delta = 0
+    var hs = 0
+    var he = 0
+    if file >= 0 && file < len(patch.files) {
+        hs = clamp_i32(patch.files[file].hunk_start, 0, len(patch.hunks))
+        he = clamp_i32(patch.files[file].hunk_end, hs, len(patch.hunks))
+    }
+    let nl = len(patch.lines)
+    for hi in hs..he {
+        let h = patch.hunks[hi]
+        let ls = clamp_i32(h.line_start, 0, nl)
+        let le = clamp_i32(h.line_end, ls, nl)
+        // The lines to find in the text, and the lines that would be there
+        // had the hunk been applied already.
+        var old_pat: [i32] = seq_new()
+        var new_pat: [i32] = seq_new()
+        var prefix_context = 0
+        var suffix_context = 0
+        var seen_change = false
+        for li in ls..le {
+            let k = patch.lines[li].kind
+            if on_old_side(k, opts.reverse) {
+                push(old_pat, li)
+            }
+            if on_old_side(k, !opts.reverse) {
+                push(new_pat, li)
+            }
+            if is_context(k) {
+                if !seen_change {
+                    prefix_context += 1
+                }
+                suffix_context += 1
+            } else {
+                seen_change = true
+                suffix_context = 0
+            }
+        }
+        // Where the header puts the hunk's first line, and where it is
+        // expected given how far the last hunk was moved. A hunk without
+        // old lines is numbered by the line before it. Both are kept under
+        // 2^30 so that nothing overflows on absurd headers.
+        var stated = h.old_start as i64
+        if opts.reverse {
+            stated = h.new_start as i64
+        }
+        if len(old_pat) == 0 {
+            stated += 1
+        }
+        if stated < 0 {
+            stated = 0
+        } else if stated > 1073741823 {
+            stated = 1073741823
+        }
+        let first = stated as i32
+        let guess = clamp_i32(first + in_offset, 0, 1073741823)
+        let t = Target { first: first, prefix_context: prefix_context, suffix_context: suffix_context, frozen: frozen, max_offset: opts.max_offset }
+        let most = min_i32(max_i32(opts.fuzz, 0), max_i32(prefix_context, suffix_context))
+        var at = 0
+        var fuzz = 0
+        var already = false
+        while true {
+            at = locate(text, &tl, patch_text, &patch.lines, &old_pat, guess, t, fuzz)
+            if at > 0 {
+                break
+            }
+            if fuzz == 0 && opts.detect_applied && len(new_pat) > 0 {
+                at = locate(text, &tl, patch_text, &patch.lines, &new_pat, guess, t, 0)
+                if at > 0 {
+                    already = true
+                    break
+                }
+            }
+            if fuzz >= most {
+                break
+            }
+            fuzz += 1
+        }
+        if at == 0 {
+            push(report.hunks, HunkResult { status: HunkStatus::Rejected, line: 0, offset: 0, fuzz: 0 })
+            report.rejected += 1
+            continue
+        }
+        if already {
+            frozen = copy_lines(text, &tl, frozen, at - 1 + len(new_pat) - suffix_context, base, out)
+            push(report.hunks, HunkResult { status: HunkStatus::AlreadyApplied, line: at + delta, offset: at - first, fuzz: 0 })
+            report.already_applied += 1
+            in_offset = (at - first) + (len(new_pat) - len(old_pat))
+            continue
+        }
+        // Walk the hunk: context lines stay as the text has them, old lines
+        // are dropped, new lines are written.
+        var old = 0
+        for li in ls..le {
+            let pl = patch.lines[li]
+            if is_context(pl.kind) {
+                old += 1
+            } else if on_old_side(pl.kind, opts.reverse) {
+                frozen = copy_lines(text, &tl, frozen, at - 1 + old, base, out)
+                frozen = min_i32(frozen + 1, input)
+                old += 1
+            } else {
+                frozen = copy_lines(text, &tl, frozen, at - 1 + old, base, out)
+                end_open_line(base, out)
+                append_range(patch_text, pl.start, pl.end, out)
+                if !pl.no_newline {
+                    push(out, '\n')
+                }
+            }
+        }
+        push(report.hunks, HunkResult { status: HunkStatus::Applied, line: at + delta, offset: at - first, fuzz: fuzz })
+        report.applied += 1
+        in_offset = at - first
+        delta += len(new_pat) - len(old_pat)
+    }
+    frozen = copy_lines(text, &tl, frozen, input, base, out)
+    return report
+}
+
+// ---------------------------------------------------------------------------
+// Three-way merge (after git's xdiff)
+// ---------------------------------------------------------------------------
+
+// A change of one side against the base: base lines i1..i1 + chg1 became the
+// side's lines i2..i2 + chg2.
+struct Change {
+    i1: i32,
+    chg1: i32,
+    i2: i32,
+    chg2: i32,
+}
+
+// A region of the merge: base lines i0.., our lines i1.., their lines i2...
+// Mode 0 is a conflict, 1 takes ours, 2 takes theirs, 4 is a conflict whose
+// sides turned out equal (ours is taken).
+struct Region {
+    mode: i32,
+    i0: i32,
+    chg0: i32,
+    i1: i32,
+    chg1: i32,
+    i2: i32,
+    chg2: i32,
+}
+
+fn changes_of(edits: &[Edit]) -> [Change] {
+    var out: [Change] = seq_new()
+    for e in edits {
+        if !is_equal_kind(e.kind) {
+            push(out, Change { i1: e.a_start, chg1: e.a_end - e.a_start, i2: e.b_start, chg2: e.b_end - e.b_start })
+        }
+    }
+    return out
+}
+
+// Adds a region, or widens the last one when the new region touches it; two
+// regions of different modes that touch become a conflict.
+fn append_region(rs: &mut [Region], r: Region) {
+    let k = len(rs)
+    if k > 0 {
+        let m = rs[k - 1]
+        if r.i1 <= m.i1 + m.chg1 || r.i2 <= m.i2 + m.chg2 {
+            var mode = m.mode
+            if r.mode != m.mode {
+                mode = 0
+            }
+            rs[k - 1] = Region { mode: mode, i0: m.i0, chg0: r.i0 + r.chg0 - m.i0, i1: m.i1, chg1: r.i1 + r.chg1 - m.i1, i2: m.i2, chg2: r.i2 + r.chg2 - m.i2 }
+            return
+        }
+    }
+    push(rs, r)
+}
+
+fn ids_equal(a: &[i32], ai: i32, b: &[i32], bi: i32, count: i32) -> bool {
+    for k in 0..count {
+        if a[ai + k] != b[bi + k] {
+            return false
+        }
+    }
+    return true
+}
+
+// 1 when line i of the text ends in CRLF, 0 when in LF alone, -1 when that
+// cannot be told (no lines, or a single line without a newline). A last line
+// without a newline is judged by the line before it.
+fn eol_is_crlf(text: &[u8], lines: &Lines, i: i32) -> i32 {
+    let n = len(lines.spans)
+    if n == 0 {
+        return -1
+    }
+    var k = clamp_i32(i, 0, n - 1)
+    var sp = lines.spans[k]
+    if k == n - 1 && (sp.end == sp.start || text[sp.end - 1] != '\n') {
+        if k == 0 {
+            return -1
+        }
+        k -= 1
+        sp = lines.spans[k]
+    }
+    if sp.end - sp.start > 1 && text[sp.end - 2] == '\r' {
+        return 1
+    }
+    return 0
+}
+
+// Copies `count` lines from line `first` of a side; with `add_newline`, a
+// last copied line that has no newline gets one.
+fn copy_side(text: &[u8], lines: &Lines, first: i32, count: i32, cr: bool, add_newline: bool, out: &mut bytes) {
+    let n = len(lines.spans)
+    let lo = clamp_i32(first, 0, n)
+    let hi = clamp_i32(first + count, lo, n)
+    if lo >= hi {
+        return
+    }
+    let end = lines.spans[hi - 1].end
+    append_range(text, lines.spans[lo].start, end, out)
+    if add_newline && text[end - 1] != '\n' {
+        if cr {
+            push(out, '\r')
+        }
+        push(out, '\n')
+    }
+}
+
+fn append_marker(c: u8, size: i32, label: &[u8], cr: bool, out: &mut bytes) {
+    for k in 0..size {
+        push(out, c)
+    }
+    if len(label) > 0 {
+        push(out, ' ')
+        std::append_bytes(out, label)
+    }
+    if cr {
+        push(out, '\r')
+    }
+    push(out, '\n')
+}
+
+fn lines_have_alnum(text: &[u8], lines: &Lines, first: i32, end: i32) -> bool {
+    for i in first..end {
+        let sp = lines.spans[i]
+        for p in sp.start..sp.end {
+            if is_alnum(text[p]) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// The default merge options: empty labels, no base sections, refined conflicts, markers of 7 characters.
+pub fn merge_options() -> MergeOptions {
+    return MergeOptions { ours_label: seq_new(), base_label: seq_new(), theirs_label: seq_new(), diff3: false, refine: true, marker_size: 7 }
+}
+
+/// Merges the changes from `base` to `ours` with the changes from `base` to `theirs`, appending the merged text to `out`, and returns the number of conflicts (0 means a clean merge). Changes that only one side made are taken; a change both sides made identically is taken once; changes that overlap or touch and differ are a conflict, written as `<<<<<<< ours-label`, our lines, (`||||||| base-label` and the base lines with `opts.diff3`,) `=======`, their lines, `>>>>>>> theirs-label`. Inside a conflict a last line without a newline is given one, and the marker lines end in CRLF when the lines around them do. Lines are compared exactly, terminators included. This follows `git merge-file` (with `--diff3` when `opts.diff3`). Cost: two line comparisons (see `diff_spans`), one more per conflict when refining, and O(output).
+pub fn merge(base: &[u8], ours: &[u8], theirs: &[u8], opts: &MergeOptions, out: &mut bytes) -> i32 {
+    let lb = split_lines(base)
+    let lo = split_lines(ours)
+    let lt = split_lines(theirs)
+    let nb = len(lb.spans)
+    let no = len(lo.spans)
+    let nt = len(lt.spans)
+    let no_label: bytes = seq_new()
+    if (nb as i64) + (no as i64) + (nt as i64) > 1073741823 {
+        // Too long to compare: one conflict holding everything.
+        append_marker('<', 7, &opts.ours_label, false, out)
+        copy_side(ours, &lo, 0, no, false, true, out)
+        append_marker('=', 7, &no_label, false, out)
+        copy_side(theirs, &lt, 0, nt, false, true, out)
+        append_marker('>', 7, &opts.theirs_label, false, out)
+        return 1
+    }
+    var it = interner_new(nb + no + nt)
+    var idb: [i32] = seq_new()
+    var ido: [i32] = seq_new()
+    var idt: [i32] = seq_new()
+    for i in 0..nb {
+        push(idb, intern(&mut it, base, ours, theirs, 0, lb.spans[i].start, lb.spans[i].end, 0))
+    }
+    for i in 0..no {
+        push(ido, intern(&mut it, base, ours, theirs, 1, lo.spans[i].start, lo.spans[i].end, 0))
+    }
+    for i in 0..nt {
+        push(idt, intern(&mut it, base, ours, theirs, 2, lt.spans[i].start, lt.spans[i].end, 0))
+    }
+    let ncls = len(it.hash)
+    // Nothing is trimmed, so that a change next to lines like its own can
+    // slide all the way down, as in git.
+    var dopts = options()
+    dopts.horizon = 1073741823
+    let x1 = changes_of(&diff_ids(&idb, &ido, ncls, &dopts))
+    let x2 = changes_of(&diff_ids(&idb, &idt, ncls, &dopts))
+    if len(x1) == 0 {
+        std::append_bytes(out, theirs)
+        return 0
+    }
+    if len(x2) == 0 {
+        std::append_bytes(out, ours)
+        return 0
+    }
+    // Pair up the two change lists in base order.
+    var rs: [Region] = seq_new()
+    var p1 = 0
+    var p2 = 0
+    while p1 < len(x1) && p2 < len(x2) {
+        let c1 = x1[p1]
+        let c2 = x2[p2]
+        if c1.i1 + c1.chg1 < c2.i1 {
+            append_region(&mut rs, Region { mode: 1, i0: c1.i1, chg0: c1.chg1, i1: c1.i2, chg1: c1.chg2, i2: c2.i2 - c2.i1 + c1.i1, chg2: c1.chg1 })
+            p1 += 1
+            continue
+        }
+        if c2.i1 + c2.chg1 < c1.i1 {
+            append_region(&mut rs, Region { mode: 2, i0: c2.i1, chg0: c2.chg1, i1: c1.i2 - c1.i1 + c2.i1, chg1: c2.chg1, i2: c2.i2, chg2: c2.chg2 })
+            p2 += 1
+            continue
+        }
+        if c1.i1 != c2.i1 || c1.chg1 != c2.chg1 || c1.chg2 != c2.chg2 || !ids_equal(&ido, c1.i2, &idt, c2.i2, c1.chg2) {
+            // The changes overlap and differ: a conflict over the union of
+            // their base ranges.
+            let off = c1.i1 - c2.i1
+            let ffo = off + c1.chg1 - c2.chg1
+            var i0 = c1.i1
+            var i1 = c1.i2
+            var i2 = c2.i2
+            if off > 0 {
+                i0 -= off
+                i1 -= off
+            } else {
+                i2 += off
+            }
+            var chg0 = c1.i1 + c1.chg1 - i0
+            var chg1 = c1.i2 + c1.chg2 - i1
+            var chg2 = c2.i2 + c2.chg2 - i2
+            if ffo < 0 {
+                chg0 -= ffo
+                chg1 -= ffo
+            } else {
+                chg2 += ffo
+            }
+            append_region(&mut rs, Region { mode: 0, i0: i0, chg0: chg0, i1: i1, chg1: chg1, i2: i2, chg2: chg2 })
+        }
+        let e1 = c1.i1 + c1.chg1
+        let e2 = c2.i1 + c2.chg1
+        if e1 >= e2 {
+            p2 += 1
+        }
+        if e2 >= e1 {
+            p1 += 1
+        }
+    }
+    while p1 < len(x1) {
+        let c1 = x1[p1]
+        append_region(&mut rs, Region { mode: 1, i0: c1.i1, chg0: c1.chg1, i1: c1.i2, chg1: c1.chg2, i2: c1.i1 + nt - nb, chg2: c1.chg1 })
+        p1 += 1
+    }
+    while p2 < len(x2) {
+        let c2 = x2[p2]
+        append_region(&mut rs, Region { mode: 2, i0: c2.i1, chg0: c2.chg1, i1: c2.i1 + no - nb, chg1: c2.chg1, i2: c2.i2, chg2: c2.chg2 })
+        p2 += 1
+    }
+    if opts.refine && !opts.diff3 {
+        // Compare the two sides of each conflict; only what differs stays
+        // a conflict.
+        var refined: [Region] = seq_new()
+        for m in &rs {
+            if m.mode != 0 || m.chg1 == 0 || m.chg2 == 0 {
+                push(refined, *m)
+                continue
+            }
+            var sub1: [i32] = seq_new()
+            var sub2: [i32] = seq_new()
+            for k in 0..m.chg1 {
+                push(sub1, ido[m.i1 + k])
+            }
+            for k in 0..m.chg2 {
+                push(sub2, idt[m.i2 + k])
+            }
+            let xs = changes_of(&diff_ids(&sub1, &sub2, ncls, &dopts))
+            if len(xs) == 0 {
+                push(refined, Region { mode: 4, i0: m.i0, chg0: m.chg0, i1: m.i1, chg1: m.chg1, i2: m.i2, chg2: m.chg2 })
+                continue
+            }
+            for x in &xs {
+                push(refined, Region { mode: 0, i0: m.i0, chg0: m.chg0, i1: m.i1 + x.i1, chg1: x.chg1, i2: m.i2 + x.i2, chg2: x.chg2 })
+            }
+        }
+        // Join conflicts that are close together.
+        rs = seq_new()
+        for m in &refined {
+            let k = len(rs)
+            if k > 0 {
+                let prev = rs[k - 1]
+                let begin = prev.i1 + prev.chg1
+                let end = m.i1
+                if prev.mode == 0 && m.mode == 0 && (end - begin <= 3 || !lines_have_alnum(ours, &lo, begin, end)) {
+                    rs[k - 1] = Region { mode: 0, i0: prev.i0, chg0: prev.chg0, i1: prev.i1, chg1: m.i1 + m.chg1 - prev.i1, i2: prev.i2, chg2: m.i2 + m.chg2 - prev.i2 }
+                    continue
+                }
+            }
+            push(rs, *m)
+        }
+    }
+    // Write the result: our text, with each region replaced by its outcome.
+    var size = opts.marker_size
+    if size < 1 {
+        size = 7
+    }
+    var conflicts = 0
+    var pos = 0
+    for m in &rs {
+        if m.mode == 4 {
+            continue
+        }
+        copy_side(ours, &lo, pos, m.i1 - pos, false, false, out)
+        if m.mode == 0 {
+            conflicts += 1
+            var before1 = 0
+            if m.i1 > 0 {
+                before1 = m.i1 - 1
+            }
+            var before2 = 0
+            if m.i2 > 0 {
+                before2 = m.i2 - 1
+            }
+            var crlf = eol_is_crlf(ours, &lo, before1)
+            if crlf != 0 {
+                crlf = eol_is_crlf(theirs, &lt, before2)
+            }
+            if crlf != 0 {
+                crlf = eol_is_crlf(base, &lb, 0)
+            }
+            let cr = crlf > 0
+            append_marker('<', size, &opts.ours_label, cr, out)
+            copy_side(ours, &lo, m.i1, m.chg1, cr, true, out)
+            if opts.diff3 {
+                append_marker('|', size, &opts.base_label, cr, out)
+                copy_side(base, &lb, m.i0, m.chg0, cr, true, out)
+            }
+            append_marker('=', size, &no_label, cr, out)
+            copy_side(theirs, &lt, m.i2, m.chg2, cr, true, out)
+            append_marker('>', size, &opts.theirs_label, cr, out)
+        } else if m.mode == 1 {
+            copy_side(ours, &lo, m.i1, m.chg1, false, false, out)
+        } else {
+            copy_side(theirs, &lt, m.i2, m.chg2, false, false, out)
+        }
+        pos = m.i1 + m.chg1
+    }
+    copy_side(ours, &lo, pos, no - pos, false, false, out)
+    return conflicts
+}

@@ -1,0 +1,13 @@
+name:fault
+version:0.1.0
+description:Text differencing and patching: Myers line, word and byte diffs, unified diff output as diff -u writes it, patch parsing and fuzzy application, and three-way merge.
+license:MIT OR Apache-2.0
+category:utilities
+keyword:diff
+keyword:patch
+keyword:merge
+keyword:unified-diff
+keyword:diff3
+keyword:myers
+keyword:text
+keyword:three-way-merge

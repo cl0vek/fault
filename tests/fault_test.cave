@@ -1,0 +1,2758 @@
+// Tests for Fault. Run from the package directory:
+//
+//     cave test tests/fault_test.cave --dep fault=src
+//
+// The expected unified and normal diffs are what GNU diff 3.12 prints for the
+// same inputs (`diff -u --label a --label b`, `diff`), the expected patch
+// results what GNU patch 2.8 produces, and the expected merges what
+// `git merge-file -p -L O -L B -L T` (git 2.56) prints. The property tests at
+// the end use a fixed-seed generator, so every run sees the same cases.
+
+use std::Option
+use std::Result
+use fault::Span
+use fault::Lines
+use fault::Edit
+use fault::EditKind
+use fault::Algorithm
+use fault::Options
+use fault::Hunk
+use fault::Terminator
+use fault::Patch
+use fault::ParseError
+use fault::ParseErrorKind
+use fault::PatchLineKind
+use fault::HunkStatus
+use fault::ApplyOptions
+use fault::MergeOptions
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn t(s: &str) -> bytes {
+    return std::bytes_from_str(s)
+}
+
+// True when `got` is exactly `want`; otherwise prints both.
+fn same(got: &bytes, want: &str) -> bool {
+    if std::bytes_eq_str(got, want) {
+        return true
+    }
+    print("got:")
+    print(got)
+    print("want:")
+    print(want)
+    return false
+}
+
+fn same_bytes(got: &bytes, want: &bytes) -> bool {
+    if std::bytes_eq(got, want) {
+        return true
+    }
+    print("got:")
+    print(got)
+    print("want:")
+    print(want)
+    return false
+}
+
+// An edit script as text: one `K a_start-a_end/b_start-b_end` per edit, where
+// K is = (equal), - (delete), + (insert) or ~ (replace).
+fn describe(edits: &[Edit]) -> bytes {
+    var out: bytes = seq_new()
+    for e in edits {
+        if len(out) > 0 {
+            push(out, ' ')
+        }
+        match e.kind {
+            Equal => { push(out, '=') }
+            Delete => { push(out, '-') }
+            Insert => { push(out, '+') }
+            Replace => { push(out, '~') }
+        }
+        std::append_i64_decimal(&mut out, e.a_start as i64)
+        push(out, '-')
+        std::append_i64_decimal(&mut out, e.a_end as i64)
+        push(out, '/')
+        std::append_i64_decimal(&mut out, e.b_start as i64)
+        push(out, '-')
+        std::append_i64_decimal(&mut out, e.b_end as i64)
+    }
+    return out
+}
+
+fn script_with(a: &str, b: &str, opts: &Options) -> bytes {
+    let ta = t(a)
+    let tb = t(b)
+    let la = fault::split_lines(&ta)
+    let lb = fault::split_lines(&tb)
+    return describe(&fault::diff_lines(&ta, &la, &tb, &lb, opts))
+}
+
+fn script(a: &str, b: &str) -> bytes {
+    return script_with(a, b, &fault::options())
+}
+
+// The unified diff of two texts with labels `a` and `b`.
+fn ud(a: &str, b: &str, context: i32) -> bytes {
+    var out: bytes = seq_new()
+    let d = fault::unified_diff(&t(a), &t(b), &t("a"), &t("b"), context, &fault::options(), &mut out)
+    return out
+}
+
+fn normal(a: &str, b: &str) -> bytes {
+    let ta = t(a)
+    let tb = t(b)
+    let la = fault::split_lines(&ta)
+    let lb = fault::split_lines(&tb)
+    let edits = fault::diff_lines(&ta, &la, &tb, &lb, &fault::options())
+    var out: bytes = seq_new()
+    fault::render_normal(&ta, &la, &tb, &lb, &edits, &mut out)
+    return out
+}
+
+fn hunks_text(a: &str, b: &str, context: i32) -> bytes {
+    let ta = t(a)
+    let tb = t(b)
+    let la = fault::split_lines(&ta)
+    let lb = fault::split_lines(&tb)
+    let edits = fault::diff_lines(&ta, &la, &tb, &lb, &fault::options())
+    let hs = fault::hunks(&edits, context)
+    var out: bytes = seq_new()
+    for h in &hs {
+        if len(out) > 0 {
+            push(out, ' ')
+        }
+        std::append_i64_decimal(&mut out, h.a_start as i64)
+        push(out, '-')
+        std::append_i64_decimal(&mut out, h.a_end as i64)
+        push(out, '/')
+        std::append_i64_decimal(&mut out, h.b_start as i64)
+        push(out, '-')
+        std::append_i64_decimal(&mut out, h.b_end as i64)
+    }
+    return out
+}
+
+// The parse error of a patch as `append_parse_error` words it, or "ok".
+fn perr(patch: &str) -> bytes {
+    var out: bytes = seq_new()
+    match fault::parse_patch(&t(patch)) {
+        Ok(p) => { std::append_str(&mut out, "ok") }
+        Err(e) => { fault::append_parse_error(e, &mut out) }
+    }
+    return out
+}
+
+// The patched text.
+fn patched(text: &str, patch: &str, opts: &ApplyOptions) -> bytes {
+    var out: bytes = seq_new()
+    let pt = t(patch)
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            let r = fault::apply_patch(&t(text), &pt, &p, 0, opts, &mut out)
+        }
+        Err(e) => { std::append_str(&mut out, "PARSE ERROR") }
+    }
+    return out
+}
+
+// What happened to each hunk: `A<line>` applied, with `+N`/`-N` for an offset
+// and `~N` for fuzz; `S<line>` already applied; `R` rejected.
+fn outcome(text: &str, patch: &str, opts: &ApplyOptions) -> bytes {
+    var out: bytes = seq_new()
+    var sink: bytes = seq_new()
+    let pt = t(patch)
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            let r = fault::apply_patch(&t(text), &pt, &p, 0, opts, &mut sink)
+            for h in &r.hunks {
+                if len(out) > 0 {
+                    push(out, ' ')
+                }
+                match h.status {
+                    Applied => { push(out, 'A') }
+                    AlreadyApplied => { push(out, 'S') }
+                    Rejected => { push(out, 'R') }
+                }
+                if h.line != 0 {
+                    std::append_i64_decimal(&mut out, h.line as i64)
+                }
+                if h.offset > 0 {
+                    push(out, '+')
+                }
+                if h.offset != 0 {
+                    std::append_i64_decimal(&mut out, h.offset as i64)
+                }
+                if h.fuzz != 0 {
+                    push(out, '~')
+                    std::append_i64_decimal(&mut out, h.fuzz as i64)
+                }
+            }
+        }
+        Err(e) => { std::append_str(&mut out, "PARSE ERROR") }
+    }
+    return out
+}
+
+fn exact() -> ApplyOptions {
+    var o = fault::apply_options()
+    o.fuzz = 0
+    o.max_offset = 0
+    return o
+}
+
+fn labelled(diff3: bool) -> MergeOptions {
+    var o = fault::merge_options()
+    std::append_str(&mut o.ours_label, "O")
+    std::append_str(&mut o.base_label, "B")
+    std::append_str(&mut o.theirs_label, "T")
+    o.diff3 = diff3
+    return o
+}
+
+fn merged(base: &str, ours: &str, theirs: &str) -> bytes {
+    var out: bytes = seq_new()
+    let c = fault::merge(&t(base), &t(ours), &t(theirs), &labelled(false), &mut out)
+    return out
+}
+
+fn merged3(base: &str, ours: &str, theirs: &str) -> bytes {
+    var out: bytes = seq_new()
+    let c = fault::merge(&t(base), &t(ours), &t(theirs), &labelled(true), &mut out)
+    return out
+}
+
+fn conflicts(base: &str, ours: &str, theirs: &str) -> i32 {
+    var out: bytes = seq_new()
+    return fault::merge(&t(base), &t(ours), &t(theirs), &labelled(false), &mut out)
+}
+
+fn spans_text(spans: &[Span]) -> bytes {
+    var out: bytes = seq_new()
+    for s in spans {
+        if len(out) > 0 {
+            push(out, ' ')
+        }
+        std::append_i64_decimal(&mut out, s.start as i64)
+        push(out, '-')
+        std::append_i64_decimal(&mut out, s.end as i64)
+    }
+    return out
+}
+
+fn term_code(x: Terminator) -> i32 {
+    match x {
+        Missing => { return 0 }
+        Lf => { return 1 }
+        CrLf => { return 2 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lines
+// ---------------------------------------------------------------------------
+
+fn test_split_empty() -> bool {
+    let x = t("")
+    let l = fault::split_lines(&x)
+    return fault::line_count(&l) == 0 && !fault::missing_final_newline(&x, &l)
+}
+
+fn test_split_one_line() -> bool {
+    let x = t("abc\n")
+    let l = fault::split_lines(&x)
+    return same(&spans_text(&l.spans), "0-4") && !fault::missing_final_newline(&x, &l)
+}
+
+fn test_split_no_final_newline() -> bool {
+    let x = t("abc\nde")
+    let l = fault::split_lines(&x)
+    return same(&spans_text(&l.spans), "0-4 4-6") && fault::missing_final_newline(&x, &l)
+}
+
+fn test_split_one_byte() -> bool {
+    let x = t("a")
+    let l = fault::split_lines(&x)
+    let y = t("\n")
+    let m = fault::split_lines(&y)
+    return same(&spans_text(&l.spans), "0-1") && same(&spans_text(&m.spans), "0-1") && fault::missing_final_newline(&x, &l) && !fault::missing_final_newline(&y, &m)
+}
+
+fn test_split_blank_lines() -> bool {
+    let x = t("\n\n\n")
+    let l = fault::split_lines(&x)
+    return same(&spans_text(&l.spans), "0-1 1-2 2-3")
+}
+
+fn test_split_crlf() -> bool {
+    let x = t("a\r\nb\n\r\nc\r")
+    let l = fault::split_lines(&x)
+    if !same(&spans_text(&l.spans), "0-3 3-5 5-7 7-9") {
+        return false
+    }
+    return term_code(fault::line_terminator(&x, &l, 0)) == 2 && term_code(fault::line_terminator(&x, &l, 1)) == 1 && term_code(fault::line_terminator(&x, &l, 2)) == 2 && term_code(fault::line_terminator(&x, &l, 3)) == 0
+}
+
+fn test_lone_cr_is_not_a_line_end() -> bool {
+    let x = t("a\rb\n")
+    let l = fault::split_lines(&x)
+    return fault::line_count(&l) == 1
+}
+
+fn test_line_content() -> bool {
+    let x = t("ab\r\ncd\n\r\nef")
+    let l = fault::split_lines(&x)
+    var s: [Span] = seq_new()
+    for i in 0..5 {
+        push(s, fault::line_content(&x, &l, i))
+    }
+    return same(&spans_text(&s), "0-2 4-6 7-7 9-11 0-0")
+}
+
+fn test_line_span_out_of_range() -> bool {
+    let x = t("a\nb\n")
+    let l = fault::split_lines(&x)
+    let lo = fault::line_span(&l, -1)
+    let hi = fault::line_span(&l, 2)
+    let ok = fault::line_span(&l, 1)
+    return lo.start == 0 && lo.end == 0 && hi.start == 0 && hi.end == 0 && ok.start == 2 && ok.end == 4 && term_code(fault::line_terminator(&x, &l, 9)) == 0
+}
+
+fn test_lines_of_another_text_do_not_trap() -> bool {
+    let long = t("aaaa\nbbbb\ncccc\n")
+    let short = t("a\n")
+    let l = fault::split_lines(&long)
+    let c = fault::line_content(&short, &l, 2)
+    return term_code(fault::line_terminator(&short, &l, 2)) == 0 && c.start == 10 && !fault::missing_final_newline(&short, &fault::split_lines(&short))
+}
+
+fn test_split_binary() -> bool {
+    var x: bytes = seq_new()
+    push(x, 0)
+    push(x, 255)
+    push(x, '\n')
+    push(x, 200)
+    push(x, 0)
+    let l = fault::split_lines(&x)
+    return same(&spans_text(&l.spans), "0-3 3-5") && fault::missing_final_newline(&x, &l)
+}
+
+fn test_lines_join_back() -> bool {
+    let x = t("one\r\ntwo\n\nthree")
+    let l = fault::split_lines(&x)
+    var out: bytes = seq_new()
+    for s in &l.spans {
+        std::append_byte_slice(&mut out, x[s.start:s.end])
+    }
+    return same_bytes(&out, &x)
+}
+
+// ---------------------------------------------------------------------------
+// Edit scripts
+// ---------------------------------------------------------------------------
+
+fn test_diff_identical() -> bool {
+    return same(&script("a\nb\nc\n", "a\nb\nc\n"), "=0-3/0-3")
+}
+
+fn test_diff_both_empty() -> bool {
+    return same(&script("", ""), "")
+}
+
+fn test_diff_first_empty() -> bool {
+    return same(&script("", "a\nb\n"), "+0-0/0-2")
+}
+
+fn test_diff_second_empty() -> bool {
+    return same(&script("a\nb\n", ""), "-0-2/0-0")
+}
+
+fn test_diff_replace_middle() -> bool {
+    return same(&script("a\nb\nc\n", "a\nx\nc\n"), "=0-1/0-1 ~1-2/1-2 =2-3/2-3")
+}
+
+fn test_diff_insert_middle() -> bool {
+    return same(&script("a\nc\n", "a\nb\nc\n"), "=0-1/0-1 +1-1/1-2 =1-2/2-3")
+}
+
+fn test_diff_delete_middle() -> bool {
+    return same(&script("a\nb\nc\n", "a\nc\n"), "=0-1/0-1 -1-2/1-1 =2-3/1-2")
+}
+
+fn test_diff_insert_at_start() -> bool {
+    return same(&script("b\n", "a\nb\n"), "+0-0/0-1 =0-1/1-2")
+}
+
+fn test_diff_insert_at_end() -> bool {
+    return same(&script("a\n", "a\nb\n"), "=0-1/0-1 +1-1/1-2")
+}
+
+fn test_diff_delete_at_start_and_end() -> bool {
+    return same(&script("x\na\nb\ny\n", "a\nb\n"), "-0-1/0-0 =1-3/0-2 -3-4/2-2")
+}
+
+fn test_diff_nothing_in_common() -> bool {
+    return same(&script("a\nb\n", "c\nd\ne\n"), "~0-2/0-3")
+}
+
+fn test_diff_two_changes() -> bool {
+    return same(&script("a\nb\nc\nd\ne\n", "a\nB\nc\nd\nE\n"), "=0-1/0-1 ~1-2/1-2 =2-4/2-4 ~4-5/4-5")
+}
+
+fn test_diff_final_newline_matters() -> bool {
+    return same(&script("a\nb\n", "a\nb"), "=0-1/0-1 ~1-2/1-2")
+}
+
+fn test_diff_both_without_final_newline() -> bool {
+    return same(&script("a\nb", "x\nb"), "~0-1/0-1 =1-2/1-2")
+}
+
+fn test_diff_crlf_differs_from_lf() -> bool {
+    return same(&script("a\r\nb\n", "a\nb\n"), "~0-1/0-1 =1-2/1-2")
+}
+
+// A line added next to an equal line is reported as the later of the two, as
+// diff does.
+fn test_diff_change_slides_down() -> bool {
+    return same(&script("a\nx\nb\n", "a\nx\nx\nb\n"), "=0-2/0-2 +2-2/2-3 =2-3/3-4")
+}
+
+fn test_diff_deleted_duplicate_slides_down() -> bool {
+    return same(&script("a\nx\nx\nb\n", "a\nx\nb\n"), "=0-2/0-2 -2-3/2-2 =3-4/2-3")
+}
+
+fn test_diff_block_slides_to_end_of_run() -> bool {
+    // "}" and "" repeat: the inserted block is reported as the last
+    // possible position.
+    return same(&script("f\n}\n\ng\n}\n", "f\n}\n\nh\n}\n\ng\n}\n"), "=0-3/0-3 +3-3/3-6 =3-5/6-8")
+}
+
+fn test_diff_ignore_case() -> bool {
+    var o = fault::options()
+    if !same(&script_with("Hello\nWorld\n", "hello\nWORLD\n", &o), "~0-2/0-2") {
+        return false
+    }
+    o.ignore_case = true
+    return same(&script_with("Hello\nWorld\n", "hello\nWORLD\n", &o), "=0-2/0-2") && same(&script_with("a\n", "b\n", &o), "~0-1/0-1")
+}
+
+fn test_diff_ignore_case_is_ascii_only() -> bool {
+    var o = fault::options()
+    o.ignore_case = true
+    return same(&script_with("\xc3\x89\n", "\xc3\xa9\n", &o), "~0-1/0-1")
+}
+
+fn test_diff_ignore_space_change() -> bool {
+    var o = fault::options()
+    o.ignore_space_change = true
+    return same(&script_with("a  b\nc \nd\n", "a b\nc\n d\n", &o), "=0-2/0-2 ~2-3/2-3")
+}
+
+fn test_diff_ignore_space_change_keeps_words_apart() -> bool {
+    var o = fault::options()
+    o.ignore_space_change = true
+    return same(&script_with("a b\n", "ab\n", &o), "~0-1/0-1") && same(&script_with("a\tb\n", "a   b\n", &o), "=0-1/0-1")
+}
+
+fn test_diff_ignore_space_change_ignores_line_ends() -> bool {
+    var o = fault::options()
+    o.ignore_space_change = true
+    return same(&script_with("a\r\nb\n", "a\nb", &o), "=0-2/0-2")
+}
+
+fn test_diff_ignore_all_space() -> bool {
+    var o = fault::options()
+    o.ignore_all_space = true
+    return same(&script_with("a b\n  c\n", "ab\nc  \n", &o), "=0-2/0-2") && same(&script_with("a b\n", "a c\n", &o), "~0-1/0-1")
+}
+
+fn test_diff_ignore_all_space_blank_lines() -> bool {
+    var o = fault::options()
+    o.ignore_all_space = true
+    return same(&script_with(" \t\nx\n", "\nx\n", &o), "=0-2/0-2")
+}
+
+fn test_diff_ignore_eol() -> bool {
+    var o = fault::options()
+    o.ignore_eol = true
+    return same(&script_with("a\r\nb\r\n", "a\nb\n", &o), "=0-2/0-2") && same(&script_with("a\rb\n", "ab\n", &o), "~0-1/0-1") && same(&script_with("a\n", "a", &o), "~0-1/0-1")
+}
+
+fn test_diff_ignore_case_and_space() -> bool {
+    var o = fault::options()
+    o.ignore_case = true
+    o.ignore_space_change = true
+    return same(&script_with("Foo  Bar\n", "foo bar \n", &o), "=0-1/0-1")
+}
+
+// With an ignore option the output still shows the original text, and equal
+// lines are shown as the first file has them.
+fn test_ignore_option_output_shows_original() -> bool {
+    var o = fault::options()
+    o.ignore_case = true
+    var out: bytes = seq_new()
+    let d = fault::unified_diff(&t("Keep\nold\n"), &t("KEEP\nnew\n"), &t("a"), &t("b"), 3, &o, &mut out)
+    return d && same(&out, "--- a\n+++ b\n@@ -1,2 +1,2 @@\n Keep\n-old\n+new\n")
+}
+
+fn test_diff_minimal_option() -> bool {
+    var o = fault::options()
+    o.minimal = true
+    return same(&script_with("a\nb\nc\n", "a\nx\nc\n", &o), "=0-1/0-1 ~1-2/1-2 =2-3/2-3")
+}
+
+fn test_diff_small_cost_limit_is_still_valid() -> bool {
+    var o = fault::options()
+    o.cost_limit = 1
+    let ta = t("a\nb\nc\nd\ne\nf\ng\nh\n")
+    let tb = t("h\ng\nf\ne\nd\nc\nb\na\n")
+    let la = fault::split_lines(&ta)
+    let lb = fault::split_lines(&tb)
+    let edits = fault::diff_lines(&ta, &la, &tb, &lb, &o)
+    var out: bytes = seq_new()
+    fault::apply_edits(&ta, &la, &tb, &lb, &edits, &mut out)
+    return same_bytes(&out, &tb)
+}
+
+fn test_diff_horizon_zero_same_script_here() -> bool {
+    var o = fault::options()
+    o.horizon = 0
+    return same(&script_with("a\nb\nc\nd\ne\n", "a\nb\nX\nd\ne\n", &o), "=0-2/0-2 ~2-3/2-3 =3-5/3-5")
+}
+
+// With no horizon the common end is cut off before the comparison, so a
+// change cannot slide into it; with one it can (GNU diff -U0 against -U3).
+fn test_diff_horizon_bounds_sliding() -> bool {
+    var o = fault::options()
+    o.horizon = 0
+    if !same(&script_with("k\nx\nz\n", "j\nk\nx\nx\nz\n", &o), "+0-0/0-1 =0-1/1-2 +1-1/2-3 =1-3/3-5") {
+        return false
+    }
+    o.horizon = 3
+    return same(&script_with("k\nx\nz\n", "j\nk\nx\nx\nz\n", &o), "+0-0/0-1 =0-2/1-3 +2-2/3-4 =2-3/4-5")
+}
+
+fn test_diff_nul_and_invalid_utf8() -> bool {
+    var a: bytes = seq_new()
+    var b: bytes = seq_new()
+    push(a, 0)
+    push(a, '\n')
+    push(a, 255)
+    push(a, 254)
+    push(a, '\n')
+    push(b, 0)
+    push(b, '\n')
+    push(b, 255)
+    push(b, 253)
+    push(b, '\n')
+    let la = fault::split_lines(&a)
+    let lb = fault::split_lines(&b)
+    return same(&describe(&fault::diff_lines(&a, &la, &b, &lb, &fault::options())), "=0-1/0-1 ~1-2/1-2")
+}
+
+fn test_diff_spans_custom_pieces() -> bool {
+    // Compare comma-separated fields.
+    let a = t("red,green,blue")
+    let b = t("red,blue,pink")
+    var sa: [Span] = seq_new()
+    push(sa, Span { start: 0, end: 3 })
+    push(sa, Span { start: 4, end: 9 })
+    push(sa, Span { start: 10, end: 14 })
+    var sb: [Span] = seq_new()
+    push(sb, Span { start: 0, end: 3 })
+    push(sb, Span { start: 4, end: 8 })
+    push(sb, Span { start: 9, end: 13 })
+    return same(&describe(&fault::diff_spans(&a, &sa, &b, &sb, &fault::options())), "=0-1/0-1 -1-2/1-1 =2-3/1-2 +3-3/2-3")
+}
+
+fn test_diff_spans_out_of_range_replaces_all() -> bool {
+    let a = t("abc")
+    let b = t("abc")
+    var sa: [Span] = seq_new()
+    push(sa, Span { start: 0, end: 4 })
+    var sb: [Span] = seq_new()
+    push(sb, Span { start: 0, end: 3 })
+    if !same(&describe(&fault::diff_spans(&a, &sa, &b, &sb, &fault::options())), "~0-1/0-1") {
+        return false
+    }
+    var bad: [Span] = seq_new()
+    push(bad, Span { start: 2, end: 1 })
+    var none: [Span] = seq_new()
+    return same(&describe(&fault::diff_spans(&a, &bad, &b, &none, &fault::options())), "-0-1/0-0") && same(&describe(&fault::diff_spans(&a, &none, &b, &bad, &fault::options())), "+0-0/0-1")
+}
+
+fn test_diff_negative_span_start_replaces_all() -> bool {
+    let a = t("abc")
+    var sa: [Span] = seq_new()
+    push(sa, Span { start: -1, end: 2 })
+    var sb: [Span] = seq_new()
+    push(sb, Span { start: 0, end: 2 })
+    return same(&describe(&fault::diff_spans(&a, &sa, &a, &sb, &fault::options())), "~0-1/0-1")
+}
+
+fn test_diff_empty_spans_are_equal() -> bool {
+    let a = t("")
+    var sa: [Span] = seq_new()
+    push(sa, Span { start: 0, end: 0 })
+    push(sa, Span { start: 0, end: 0 })
+    var sb: [Span] = seq_new()
+    push(sb, Span { start: 0, end: 0 })
+    return same(&describe(&fault::diff_spans(&a, &sa, &a, &sb, &fault::options())), "=0-1/0-1 -1-2/1-1")
+}
+
+fn test_diff_long_common_prefix_and_suffix() -> bool {
+    var a: bytes = seq_new()
+    var b: bytes = seq_new()
+    for i in 0..500 {
+        std::append_str(&mut a, "same\n")
+        std::append_str(&mut b, "same\n")
+    }
+    std::append_str(&mut a, "old\n")
+    std::append_str(&mut b, "new\n")
+    for i in 0..500 {
+        std::append_str(&mut a, "tail\n")
+        std::append_str(&mut b, "tail\n")
+    }
+    let la = fault::split_lines(&a)
+    let lb = fault::split_lines(&b)
+    return same(&describe(&fault::diff_lines(&a, &la, &b, &lb, &fault::options())), "=0-500/0-500 ~500-501/500-501 =501-1001/501-1001")
+}
+
+fn test_patience_unique_lines_anchor() -> bool {
+    var o = fault::options()
+    o.algorithm = Algorithm::Patience
+    // `one` and `two` are the unique lines; they cross, so only one of them
+    // can stay matched, and the lines after it follow.
+    return same(&script_with("one\n}\ntwo\n}\n", "two\n}\none\n}\n", &o), "-0-2/0-0 =2-4/0-2 +4-4/2-4")
+}
+
+fn test_patience_simple_cases() -> bool {
+    var o = fault::options()
+    o.algorithm = Algorithm::Patience
+    return same(&script_with("a\nb\nc\n", "a\nx\nc\n", &o), "=0-1/0-1 ~1-2/1-2 =2-3/2-3") && same(&script_with("", "a\n", &o), "+0-0/0-1") && same(&script_with("a\n", "", &o), "-0-1/0-0") && same(&script_with("a\na\na\n", "a\na\n", &o), "=0-2/0-2 -2-3/2-2")
+}
+
+fn test_patience_no_unique_lines_falls_back() -> bool {
+    var o = fault::options()
+    o.algorithm = Algorithm::Patience
+    return same(&script_with("x\nx\ny\ny\n", "y\ny\nx\nx\n", &o), "-0-2/0-0 =2-4/0-2 +4-4/2-4")
+}
+
+// ---------------------------------------------------------------------------
+// Integers, bytes, words, characters
+// ---------------------------------------------------------------------------
+
+fn ints(text: &str) -> [i64] {
+    // Space-separated decimal numbers.
+    let b = t(text)
+    var out: [i64] = seq_new()
+    var start = 0
+    for i in 0..len(b) + 1 {
+        if i == len(b) || b[i] == ' ' {
+            if i > start {
+                match std::parse_i64_decimal(b[start:i]) {
+                    Some(v) => { push(out, v) }
+                    None => { }
+                }
+            }
+            start = i + 1
+        }
+    }
+    return out
+}
+
+fn iscript(a: &str, b: &str) -> bytes {
+    return describe(&fault::diff_i64(&ints(a), &ints(b), &fault::options()))
+}
+
+fn test_i64_basic() -> bool {
+    return same(&iscript("1 2 3 4", "1 3 4 5"), "=0-1/0-1 -1-2/1-1 =2-4/1-3 +4-4/3-4")
+}
+
+fn test_i64_empty() -> bool {
+    return same(&iscript("", ""), "") && same(&iscript("1", ""), "-0-1/0-0") && same(&iscript("", "1 2"), "+0-0/0-2")
+}
+
+fn test_i64_identical() -> bool {
+    return same(&iscript("5 5 5", "5 5 5"), "=0-3/0-3")
+}
+
+fn test_i64_extreme_values() -> bool {
+    return same(&iscript("-9223372036854775808 0 9223372036854775807", "9223372036854775807 0 -9223372036854775808"), "-0-2/0-0 =2-3/0-1 +3-3/1-3")
+}
+
+fn test_i64_negative_and_zero_distinct() -> bool {
+    return same(&iscript("0 -1 1", "0 1 -1"), "=0-1/0-1 -1-2/1-1 =2-3/1-2 +3-3/2-3")
+}
+
+fn test_i64_many_values() -> bool {
+    var a: [i64] = seq_new()
+    var b: [i64] = seq_new()
+    for i in 0..2000 {
+        push(a, (i as i64) * 1000003)
+        if i != 700 {
+            push(b, (i as i64) * 1000003)
+        }
+    }
+    return same(&describe(&fault::diff_i64(&a, &b, &fault::options())), "=0-700/0-700 -700-701/700-700 =701-2000/700-1999")
+}
+
+fn test_bytes_basic() -> bool {
+    return same(&describe(&fault::diff_bytes(&t("kitten"), &t("sitting"), &fault::options())), "~0-1/0-1 =1-4/1-4 ~4-5/4-5 =5-6/5-6 +6-6/6-7")
+}
+
+fn test_bytes_empty_and_equal() -> bool {
+    let o = fault::options()
+    return same(&describe(&fault::diff_bytes(&t(""), &t(""), &o)), "") && same(&describe(&fault::diff_bytes(&t("abc"), &t("abc"), &o)), "=0-3/0-3") && same(&describe(&fault::diff_bytes(&t(""), &t("ab"), &o)), "+0-0/0-2")
+}
+
+fn test_bytes_ignore_case() -> bool {
+    var o = fault::options()
+    o.ignore_case = true
+    return same(&describe(&fault::diff_bytes(&t("AbC"), &t("abc"), &o)), "=0-3/0-3")
+}
+
+fn test_bytes_all_values() -> bool {
+    var a: bytes = seq_new()
+    var b: bytes = seq_new()
+    for i in 0..256 {
+        push(a, i as u8)
+        if i != 0 && i != 255 {
+            push(b, i as u8)
+        }
+    }
+    return same(&describe(&fault::diff_bytes(&a, &b, &fault::options())), "-0-1/0-0 =1-255/0-254 -255-256/254-254")
+}
+
+fn test_split_words() -> bool {
+    return same(&spans_text(&fault::split_words(&t("foo(bar_1,  x);"))), "0-3 3-4 4-9 9-10 10-12 12-13 13-14 14-15")
+}
+
+fn test_split_words_empty_and_spaces() -> bool {
+    return same(&spans_text(&fault::split_words(&t(""))), "") && same(&spans_text(&fault::split_words(&t(" \t\n"))), "0-3") && same(&spans_text(&fault::split_words(&t("a"))), "0-1")
+}
+
+fn test_split_words_keeps_utf8_words_whole() -> bool {
+    return same(&spans_text(&fault::split_words(&t("na\xc3\xafve caf\xc3\xa9!"))), "0-6 6-7 7-12 12-13")
+}
+
+fn test_split_words_punctuation_is_single() -> bool {
+    return same(&spans_text(&fault::split_words(&t("a->b"))), "0-1 1-2 2-3 3-4")
+}
+
+fn test_diff_words_basic() -> bool {
+    let a = t("the quick brown fox")
+    let b = t("the slow brown dog")
+    let wd = fault::diff_words(&a, &b, &fault::options())
+    if !same(&describe(&wd.edits), "=0-2/0-2 ~2-3/2-3 =3-6/3-6 ~6-7/6-7") {
+        return false
+    }
+    return same(&spans_text(&fault::changed_ranges(&wd.edits, &wd.a_words, false)), "4-9 16-19") && same(&spans_text(&fault::changed_ranges(&wd.edits, &wd.b_words, true)), "4-8 15-18")
+}
+
+fn test_diff_words_insertion_has_no_old_range() -> bool {
+    let a = t("f(x)")
+    let b = t("f(x, y)")
+    let wd = fault::diff_words(&a, &b, &fault::options())
+    return same(&spans_text(&fault::changed_ranges(&wd.edits, &wd.a_words, false)), "") && same(&spans_text(&fault::changed_ranges(&wd.edits, &wd.b_words, true)), "3-6")
+}
+
+fn test_diff_words_identical_and_empty() -> bool {
+    let o = fault::options()
+    let wd = fault::diff_words(&t("same text"), &t("same text"), &o)
+    let we = fault::diff_words(&t(""), &t(""), &o)
+    return fault::edit_distance(&wd.edits) == 0 && len(wd.a_words) == 3 && len(we.edits) == 0 && len(we.a_words) == 0
+}
+
+fn test_changed_ranges_joins_neighbours() -> bool {
+    var spans: [Span] = seq_new()
+    push(spans, Span { start: 0, end: 2 })
+    push(spans, Span { start: 2, end: 5 })
+    push(spans, Span { start: 5, end: 6 })
+    var edits: [Edit] = seq_new()
+    push(edits, Edit { kind: EditKind::Delete, a_start: 0, a_end: 1, b_start: 0, b_end: 0 })
+    push(edits, Edit { kind: EditKind::Replace, a_start: 1, a_end: 2, b_start: 0, b_end: 1 })
+    push(edits, Edit { kind: EditKind::Equal, a_start: 2, a_end: 3, b_start: 1, b_end: 2 })
+    return same(&spans_text(&fault::changed_ranges(&edits, &spans, false)), "0-5")
+}
+
+fn test_changed_ranges_skips_bad_edits() -> bool {
+    var spans: [Span] = seq_new()
+    push(spans, Span { start: 0, end: 2 })
+    var edits: [Edit] = seq_new()
+    push(edits, Edit { kind: EditKind::Delete, a_start: 0, a_end: 5, b_start: 0, b_end: 0 })
+    push(edits, Edit { kind: EditKind::Delete, a_start: -3, a_end: 1, b_start: 0, b_end: 0 })
+    push(edits, Edit { kind: EditKind::Delete, a_start: 0, a_end: 1, b_start: 0, b_end: 0 })
+    return same(&spans_text(&fault::changed_ranges(&edits, &spans, false)), "0-2")
+}
+
+fn test_split_chars_utf8() -> bool {
+    // a, e-acute (2 bytes), euro sign (3), an emoji (4).
+    return same(&spans_text(&fault::split_chars(&t("a\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80"))), "0-1 1-3 3-6 6-10")
+}
+
+fn test_split_chars_invalid() -> bool {
+    var x: bytes = seq_new()
+    push(x, 195)
+    push(x, 'a')
+    push(x, 128)
+    push(x, 226)
+    push(x, 130)
+    push(x, 255)
+    push(x, 240)
+    return same(&spans_text(&fault::split_chars(&x)), "0-1 1-2 2-3 3-4 4-5 5-6 6-7")
+}
+
+fn test_diff_chars() -> bool {
+    let a = t("caf\xc3\xa9")
+    let b = t("cafe")
+    let ca = fault::split_chars(&a)
+    let cb = fault::split_chars(&b)
+    let edits = fault::diff_spans(&a, &ca, &b, &cb, &fault::options())
+    return same(&describe(&edits), "=0-3/0-3 ~3-4/3-4") && same(&spans_text(&fault::changed_ranges(&edits, &ca, false)), "3-5")
+}
+
+// ---------------------------------------------------------------------------
+// Counting and transforming scripts
+// ---------------------------------------------------------------------------
+
+fn edits_of(a: &str, b: &str) -> [Edit] {
+    let ta = t(a)
+    let tb = t(b)
+    let la = fault::split_lines(&ta)
+    let lb = fault::split_lines(&tb)
+    return fault::diff_lines(&ta, &la, &tb, &lb, &fault::options())
+}
+
+fn test_stats() -> bool {
+    let st = fault::stats(&edits_of("a\nb\nc\nd\n", "a\nx\ny\nd\ne\n"))
+    return st.equal == 2 && st.deleted == 2 && st.inserted == 3
+}
+
+fn test_stats_empty_script() -> bool {
+    let st = fault::stats(&edits_of("", ""))
+    return st.equal == 0 && st.deleted == 0 && st.inserted == 0
+}
+
+fn test_edit_distance() -> bool {
+    return fault::edit_distance(&edits_of("a\nb\nc\n", "a\nc\nd\n")) == 2 && fault::edit_distance(&edits_of("a\n", "a\n")) == 0
+}
+
+fn test_similarity() -> bool {
+    let same_ratio = fault::similarity(&edits_of("a\nb\n", "a\nb\n"))
+    let none = fault::similarity(&edits_of("a\nb\n", "c\nd\n"))
+    let half = fault::similarity(&edits_of("a\nb\n", "a\nc\n"))
+    let empty = fault::similarity(&edits_of("", ""))
+    let one_empty = fault::similarity(&edits_of("", "a\n"))
+    return same_ratio == 1.0 && none == 0.0 && half == 0.5 && empty == 1.0 && one_empty == 0.0
+}
+
+fn test_invert_edits() -> bool {
+    let e = edits_of("a\nb\nc\n", "a\nc\nd\n")
+    return same(&describe(&e), "=0-1/0-1 -1-2/1-1 =2-3/1-2 +3-3/2-3") && same(&describe(&fault::invert_edits(&e)), "=0-1/0-1 +1-1/1-2 =1-2/2-3 -2-3/3-3")
+}
+
+fn test_invert_twice_is_identity() -> bool {
+    let e = edits_of("a\nb\nc\nd\n", "x\nb\nd\ny\nz\n")
+    return same_bytes(&describe(&fault::invert_edits(&fault::invert_edits(&e))), &describe(&e))
+}
+
+fn test_apply_edits() -> bool {
+    let ta = t("a\nb\nc\n")
+    let tb = t("a\nx\ny\nc")
+    let la = fault::split_lines(&ta)
+    let lb = fault::split_lines(&tb)
+    let e = fault::diff_lines(&ta, &la, &tb, &lb, &fault::options())
+    var out: bytes = seq_new()
+    fault::apply_edits(&ta, &la, &tb, &lb, &e, &mut out)
+    var back: bytes = seq_new()
+    fault::apply_edits(&tb, &lb, &ta, &la, &fault::invert_edits(&e), &mut back)
+    return same_bytes(&out, &tb) && same_bytes(&back, &ta)
+}
+
+fn test_apply_edits_clips_bad_ranges() -> bool {
+    let ta = t("a\nb\n")
+    let la = fault::split_lines(&ta)
+    var e: [Edit] = seq_new()
+    push(e, Edit { kind: EditKind::Equal, a_start: -5, a_end: 1, b_start: 0, b_end: 0 })
+    push(e, Edit { kind: EditKind::Insert, a_start: 1, a_end: 1, b_start: 1, b_end: 99 })
+    push(e, Edit { kind: EditKind::Equal, a_start: 7, a_end: 3, b_start: 0, b_end: 0 })
+    var out: bytes = seq_new()
+    fault::apply_edits(&ta, &la, &ta, &la, &e, &mut out)
+    return same(&out, "a\nb\n")
+}
+
+// ---------------------------------------------------------------------------
+// Hunks
+// ---------------------------------------------------------------------------
+
+fn numbered(n: i32) -> bytes {
+    var out: bytes = seq_new()
+    for i in 1..n + 1 {
+        std::append_i64_decimal(&mut out, i as i64)
+        push(out, '\n')
+    }
+    return out
+}
+
+// The numbers 1..n one per line, with the given lines replaced by `X<line>`.
+fn numbered_with(n: i32, c1: i32, c2: i32) -> bytes {
+    var out: bytes = seq_new()
+    for i in 1..n + 1 {
+        if i == c1 || i == c2 {
+            push(out, 'X')
+        }
+        std::append_i64_decimal(&mut out, i as i64)
+        push(out, '\n')
+    }
+    return out
+}
+
+fn hunks_of(a: &bytes, b: &bytes, context: i32) -> bytes {
+    let la = fault::split_lines(a)
+    let lb = fault::split_lines(b)
+    let edits = fault::diff_lines(a, &la, b, &lb, &fault::options())
+    let hs = fault::hunks(&edits, context)
+    var out: bytes = seq_new()
+    for h in &hs {
+        if len(out) > 0 {
+            push(out, ' ')
+        }
+        std::append_i64_decimal(&mut out, h.a_start as i64)
+        push(out, '-')
+        std::append_i64_decimal(&mut out, h.a_end as i64)
+        push(out, '/')
+        std::append_i64_decimal(&mut out, h.b_start as i64)
+        push(out, '-')
+        std::append_i64_decimal(&mut out, h.b_end as i64)
+    }
+    return out
+}
+
+fn test_hunks_none_when_equal() -> bool {
+    return same(&hunks_text("a\nb\n", "a\nb\n", 3), "") && same(&hunks_text("", "", 3), "")
+}
+
+fn test_hunks_single_with_context() -> bool {
+    return same(&hunks_of(&numbered(20), &numbered_with(20, 10, 0), 3), "6-13/6-13")
+}
+
+fn test_hunks_clipped_at_start_and_end() -> bool {
+    return same(&hunks_of(&numbered(5), &numbered_with(5, 1, 5), 3), "0-5/0-5") && same(&hunks_of(&numbered(9), &numbered_with(9, 2, 0), 3), "0-5/0-5") && same(&hunks_of(&numbered(9), &numbered_with(9, 8, 0), 3), "4-9/4-9")
+}
+
+// Changes at lines 5 and 12 have 6 unchanged lines between them: one hunk
+// with context 3, two with context 2.
+fn test_hunks_join_when_contexts_touch() -> bool {
+    return same(&hunks_of(&numbered(20), &numbered_with(20, 5, 12), 3), "1-15/1-15") && same(&hunks_of(&numbered(20), &numbered_with(20, 5, 12), 2), "2-7/2-7 9-14/9-14")
+}
+
+// Seven unchanged lines between the changes: two hunks with context 3.
+fn test_hunks_split_when_contexts_do_not_touch() -> bool {
+    return same(&hunks_of(&numbered(20), &numbered_with(20, 5, 13), 3), "1-8/1-8 9-16/9-16")
+}
+
+fn test_hunks_context_zero() -> bool {
+    return same(&hunks_of(&numbered(9), &numbered_with(9, 3, 5), 0), "2-3/2-3 4-5/4-5")
+}
+
+fn test_hunks_negative_context_is_zero() -> bool {
+    return same(&hunks_of(&numbered(9), &numbered_with(9, 3, 5), -4), "2-3/2-3 4-5/4-5")
+}
+
+fn test_hunks_huge_context() -> bool {
+    return same(&hunks_of(&numbered(9), &numbered_with(9, 3, 5), 2147483647), "0-9/0-9")
+}
+
+fn test_hunks_different_lengths() -> bool {
+    return same(&hunks_text("a\nb\nc\nd\ne\nf\n", "a\nb\nc\nX\nY\nd\ne\nf\n", 1), "2-4/2-6")
+}
+
+fn test_hunks_edit_range() -> bool {
+    let e = edits_of("a\nb\nc\nd\ne\n", "a\nB\nc\nD\ne\n")
+    let hs = fault::hunks(&e, 3)
+    return len(hs) == 1 && hs[0].edit_start == 1 && hs[0].edit_end == 4
+}
+
+fn test_hunks_of_empty_script() -> bool {
+    var e: [Edit] = seq_new()
+    let hs = fault::hunks(&e, 3)
+    return len(hs) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Unified and normal output
+// ---------------------------------------------------------------------------
+
+fn test_unified_simple_change() -> bool {
+    return same(&ud("a\nb\nc\n", "a\nx\nc\n", 3), "--- a\n+++ b\n@@ -1,3 +1,3 @@\n a\n-b\n+x\n c\n")
+}
+
+fn test_unified_identical_writes_nothing() -> bool {
+    var out: bytes = seq_new()
+    let d = fault::unified_diff(&t("a\n"), &t("a\n"), &t("a"), &t("b"), 3, &fault::options(), &mut out)
+    return !d && len(out) == 0
+}
+
+fn test_unified_from_empty() -> bool {
+    return same(&ud("", "x\n", 3), "--- a\n+++ b\n@@ -0,0 +1 @@\n+x\n") && same(&ud("", "x\ny\n", 3), "--- a\n+++ b\n@@ -0,0 +1,2 @@\n+x\n+y\n")
+}
+
+fn test_unified_to_empty() -> bool {
+    return same(&ud("x\n", "", 3), "--- a\n+++ b\n@@ -1 +0,0 @@\n-x\n") && same(&ud("x\ny\n", "", 3), "--- a\n+++ b\n@@ -1,2 +0,0 @@\n-x\n-y\n")
+}
+
+fn test_unified_single_line_ranges() -> bool {
+    return same(&ud("a\n", "b\n", 3), "--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n")
+}
+
+fn test_unified_new_file_lacks_newline() -> bool {
+    return same(&ud("a\n", "a", 3), "--- a\n+++ b\n@@ -1 +1 @@\n-a\n+a\n\\ No newline at end of file\n")
+}
+
+fn test_unified_old_file_lacks_newline() -> bool {
+    return same(&ud("a", "a\n", 3), "--- a\n+++ b\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\n")
+}
+
+fn test_unified_both_lack_newline_in_context() -> bool {
+    return same(&ud("x\ny", "z\ny", 3), "--- a\n+++ b\n@@ -1,2 +1,2 @@\n-x\n+z\n y\n\\ No newline at end of file\n")
+}
+
+fn test_unified_both_lack_newline_changed() -> bool {
+    return same(&ud("a\nx", "a\ny", 3), "--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n-x\n\\ No newline at end of file\n+y\n\\ No newline at end of file\n")
+}
+
+fn test_unified_context_zero_insert() -> bool {
+    return same(&ud("a\nb\n", "a\nn\nb\n", 0), "--- a\n+++ b\n@@ -1,0 +2 @@\n+n\n")
+}
+
+fn test_unified_context_zero_delete() -> bool {
+    return same(&ud("a\nn\nb\n", "a\nb\n", 0), "--- a\n+++ b\n@@ -2 +1,0 @@\n-n\n")
+}
+
+fn test_unified_context_zero_insert_at_start() -> bool {
+    return same(&ud("b\n", "a\nb\n", 0), "--- a\n+++ b\n@@ -0,0 +1 @@\n+a\n")
+}
+
+fn test_unified_context_one() -> bool {
+    return same(&ud("a\nb\nc\nd\ne\n", "a\nb\nX\nd\ne\n", 1), "--- a\n+++ b\n@@ -2,3 +2,3 @@\n b\n-c\n+X\n d\n")
+}
+
+fn test_unified_two_hunks() -> bool {
+    var out: bytes = seq_new()
+    let d = fault::unified_diff(&numbered(20), &numbered_with(20, 3, 16), &t("a"), &t("b"), 2, &fault::options(), &mut out)
+    return same(&out, "--- a\n+++ b\n@@ -1,5 +1,5 @@\n 1\n 2\n-3\n+X3\n 4\n 5\n@@ -14,5 +14,5 @@\n 14\n 15\n-16\n+X16\n 17\n 18\n")
+}
+
+fn test_unified_joined_hunk() -> bool {
+    var out: bytes = seq_new()
+    let d = fault::unified_diff(&numbered(9), &numbered_with(9, 3, 6), &t("a"), &t("b"), 1, &fault::options(), &mut out)
+    return same(&out, "--- a\n+++ b\n@@ -2,6 +2,6 @@\n 2\n-3\n+X3\n 4\n 5\n-6\n+X6\n 7\n")
+}
+
+fn test_unified_labels_are_bytes() -> bool {
+    var out: bytes = seq_new()
+    var old_label = t("dir/old name.txt\t2026-01-01 00:00:00")
+    var new_label: bytes = seq_new()
+    push(new_label, 255)
+    let d = fault::unified_diff(&t("a\n"), &t("b\n"), &old_label, &new_label, 3, &fault::options(), &mut out)
+    var want = t("--- dir/old name.txt\t2026-01-01 00:00:00\n+++ ")
+    push(want, 255)
+    std::append_str(&mut want, "\n@@ -1 +1 @@\n-a\n+b\n")
+    return same_bytes(&out, &want)
+}
+
+fn test_unified_crlf_lines_pass_through() -> bool {
+    return same(&ud("a\r\nb\r\n", "a\r\nc\r\n", 3), "--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\r\n-b\r\n+c\r\n")
+}
+
+fn test_unified_negative_context() -> bool {
+    return same(&ud("a\nb\nc\n", "a\nx\nc\n", -1), "--- a\n+++ b\n@@ -2 +2 @@\n-b\n+x\n")
+}
+
+fn test_unified_appends_to_existing_output() -> bool {
+    var out = t("prefix\n")
+    let d = fault::unified_diff(&t("a\n"), &t("b\n"), &t("a"), &t("b"), 3, &fault::options(), &mut out)
+    return same(&out, "prefix\n--- a\n+++ b\n@@ -1 +1 @@\n-a\n+b\n")
+}
+
+fn test_render_unified_without_header() -> bool {
+    let ta = t("a\nb\n")
+    let tb = t("a\nc\n")
+    let la = fault::split_lines(&ta)
+    let lb = fault::split_lines(&tb)
+    let e = fault::diff_lines(&ta, &la, &tb, &lb, &fault::options())
+    var out: bytes = seq_new()
+    fault::render_unified(&ta, &la, &tb, &lb, &e, 3, &mut out)
+    return same(&out, "@@ -1,2 +1,2 @@\n a\n-b\n+c\n")
+}
+
+fn test_render_unified_bad_script_does_not_trap() -> bool {
+    let ta = t("a\nb\n")
+    let la = fault::split_lines(&ta)
+    var e: [Edit] = seq_new()
+    push(e, Edit { kind: EditKind::Replace, a_start: -2, a_end: 50, b_start: 1, b_end: 2000000000 })
+    var out: bytes = seq_new()
+    fault::render_unified(&ta, &la, &ta, &la, &e, 3, &mut out)
+    fault::render_normal(&ta, &la, &ta, &la, &e, &mut out)
+    return len(out) > 0
+}
+
+fn test_append_file_header() -> bool {
+    var out: bytes = seq_new()
+    fault::append_file_header(&t("a/x"), &t("b/x"), &mut out)
+    return same(&out, "--- a/x\n+++ b/x\n")
+}
+
+fn test_normal_change() -> bool {
+    return same(&normal("a\nb\nc\n", "a\nx\nc\n"), "2c2\n< b\n---\n> x\n")
+}
+
+fn test_normal_add() -> bool {
+    return same(&normal("a\nb\n", "a\nn\nm\nb\n"), "1a2,3\n> n\n> m\n")
+}
+
+fn test_normal_delete() -> bool {
+    return same(&normal("a\nn\nm\nb\n", "a\nb\n"), "2,3d1\n< n\n< m\n")
+}
+
+fn test_normal_ranges() -> bool {
+    return same(&normal("a\nb\nc\n", "x\ny\n"), "1,3c1,2\n< a\n< b\n< c\n---\n> x\n> y\n") && same(&normal("", "x\n"), "0a1\n> x\n") && same(&normal("x\n", ""), "1d0\n< x\n")
+}
+
+fn test_normal_no_newline() -> bool {
+    return same(&normal("a", "a\n"), "1c1\n< a\n\\ No newline at end of file\n---\n> a\n") && same(&normal("a\n", "a"), "1c1\n< a\n---\n> a\n\\ No newline at end of file\n")
+}
+
+fn test_normal_identical() -> bool {
+    return same(&normal("a\n", "a\n"), "")
+}
+
+// ---------------------------------------------------------------------------
+// Parsing patches
+// ---------------------------------------------------------------------------
+
+fn name_is(name: &bytes, want: &str) -> bool {
+    return same(name, want)
+}
+
+fn test_parse_simple() -> bool {
+    let pt = t("--- a\n+++ b\n@@ -1,3 +1,3 @@\n a\n-b\n+x\n c\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            if len(p.files) != 1 || len(p.hunks) != 1 || len(p.lines) != 4 {
+                return false
+            }
+            let f = &p.files[0]
+            let h = p.hunks[0]
+            return name_is(&f.old_name, "a") && name_is(&f.new_name, "b") && f.hunk_start == 0 && f.hunk_end == 1 && f.header_line == 1 && h.old_start == 1 && h.old_count == 3 && h.new_start == 1 && h.new_count == 3 && h.line_start == 0 && h.line_end == 4 && h.header_line == 3
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn kinds_text(p: &Patch, pt: &bytes) -> bytes {
+    var out: bytes = seq_new()
+    for l in &p.lines {
+        match l.kind {
+            Context => { push(out, ' ') }
+            Removed => { push(out, '-') }
+            Added => { push(out, '+') }
+        }
+        std::append_byte_slice(&mut out, pt[l.start:l.end])
+        if l.no_newline {
+            push(out, '$')
+        }
+        push(out, '|')
+    }
+    return out
+}
+
+fn test_parse_lines() -> bool {
+    let pt = t("--- a\n+++ b\n@@ -1,3 +1,3 @@\n a\n-b\n+x\n c\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => { return same(&kinds_text(&p, &pt), " a|-b|+x| c|") }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_empty_patch() -> bool {
+    match fault::parse_patch(&t("")) {
+        Ok(p) => { return len(p.files) == 0 && len(p.hunks) == 0 && len(p.lines) == 0 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_only_garbage() -> bool {
+    match fault::parse_patch(&t("Hello,\n\nplease apply.\n-- \nsignature\n")) {
+        Ok(p) => { return len(p.files) == 0 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_omitted_counts() -> bool {
+    let pt = t("--- a\n+++ b\n@@ -5 +7 @@\n-x\n+y\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            let h = p.hunks[0]
+            return h.old_start == 5 && h.old_count == 1 && h.new_start == 7 && h.new_count == 1
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_zero_counts() -> bool {
+    let pt = t("--- a\n+++ b\n@@ -0,0 +1,2 @@\n+x\n+y\n@@ -4,2 +5,0 @@\n-p\n-q\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            return len(p.hunks) == 2 && p.hunks[0].old_start == 0 && p.hunks[0].old_count == 0 && p.hunks[0].new_count == 2 && p.hunks[1].new_start == 5 && p.hunks[1].new_count == 0 && p.hunks[1].line_start == 2 && p.hunks[1].line_end == 4
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_section_text() -> bool {
+    let pt = t("--- a\n+++ b\n@@ -1 +1 @@ fn main() {\n-x\n+y\n@@ -9 +9 @@\n-p\n+q\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            let s = p.hunks[0].section
+            let s2 = p.hunks[1].section
+            return std::bytes_eq_str(pt[s.start:s.end], "fn main() {") && s2.start == s2.end
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_timestamps() -> bool {
+    let pt = t("--- old.txt\t2026-12-14 10:00:00.000000000 +0000\n+++ new.txt\t2026-12-14 10:00:01.000000000 +0000\n@@ -1 +1 @@\n-x\n+y\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            let f = &p.files[0]
+            return name_is(&f.old_name, "old.txt") && name_is(&f.new_name, "new.txt")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_name_with_spaces() -> bool {
+    let pt = t("--- a/my file.txt\n+++ b/my file.txt\t\n@@ -1 +1 @@\n-x\n+y\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            let f = &p.files[0]
+            return name_is(&f.old_name, "a/my file.txt") && name_is(&f.new_name, "b/my file.txt")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_quoted_names() -> bool {
+    let pt = t("--- \"a/tab\\there \\\"q\\\" \\\\ \\303\\251\\n\"\n+++ \"b/\\a\\b\\f\\r\\v\\0\"\n@@ -1 +1 @@\n-x\n+y\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            let f = &p.files[0]
+            var want: bytes = seq_new()
+            std::append_str(&mut want, "b/")
+            push(want, 7)
+            push(want, 8)
+            push(want, 12)
+            push(want, 13)
+            push(want, 11)
+            push(want, 0)
+            return name_is(&f.old_name, "a/tab\there \"q\" \\ \xc3\xa9\n") && same_bytes(&f.new_name, &want)
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_bad_quoted_names() -> bool {
+    return same(&perr("--- \"a/x\n+++ b\n@@ -1 +1 @@\n-x\n+y\n"), "line 1: malformed quoted file name") && same(&perr("--- a\n+++ \"b\\q\"\n@@ -1 +1 @@\n-x\n+y\n"), "line 2: malformed quoted file name") && same(&perr("--- a\n+++ \"b\\777\"\n@@ -1 +1 @@\n-x\n+y\n"), "line 2: malformed quoted file name") && same(&perr("--- \"a\\\n+++ b\n"), "line 1: malformed quoted file name")
+}
+
+fn test_parse_two_files() -> bool {
+    let pt = t("--- a/one\n+++ b/one\n@@ -1 +1 @@\n-x\n+y\n--- a/two\n+++ b/two\n@@ -1 +1 @@\n-p\n+q\n@@ -5 +5 @@\n-r\n+s\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            if len(p.files) != 2 || len(p.hunks) != 3 {
+                return false
+            }
+            let f = &p.files[0]
+            let g = &p.files[1]
+            return name_is(&f.old_name, "a/one") && f.hunk_start == 0 && f.hunk_end == 1 && name_is(&g.new_name, "b/two") && g.hunk_start == 1 && g.hunk_end == 3 && g.header_line == 6
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_git_header() -> bool {
+    let pt = t("From 1234 Mon Sep 17 00:00:00 2001\nSubject: change\n\n---\n file | 2 +-\n\ndiff --git a/file b/file\nindex 0123abc..4567def 100644\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-x\n+y\n-- \n2.56.1\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            if len(p.files) != 1 {
+                return false
+            }
+            let f = &p.files[0]
+            return name_is(&f.old_name, "a/file") && name_is(&f.new_name, "b/file") && f.header_line == 7 && f.hunk_end == 1 && !f.is_new && !f.is_delete && f.old_mode == -1
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_git_mode_change() -> bool {
+    let pt = t("diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            let f = &p.files[0]
+            return len(p.files) == 1 && f.old_mode == 33188 && f.new_mode == 33261 && f.hunk_start == f.hunk_end && name_is(&f.old_name, "a/run.sh") && name_is(&f.new_name, "b/run.sh")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_git_new_file() -> bool {
+    let pt = t("diff --git a/n b/n\nnew file mode 100644\nindex 0000000..1234567\n--- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+hi\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            let f = &p.files[0]
+            return f.is_new && !f.is_delete && f.new_mode == 33188 && name_is(&f.old_name, "/dev/null") && name_is(&f.new_name, "b/n")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_git_deleted_file() -> bool {
+    let pt = t("diff --git a/n b/n\ndeleted file mode 100755\nindex 1234567..0000000\n--- a/n\n+++ /dev/null\n@@ -1 +0,0 @@\n-hi\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            let f = &p.files[0]
+            return f.is_delete && !f.is_new && f.old_mode == 33261 && name_is(&f.new_name, "/dev/null")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_dev_null_without_git_header() -> bool {
+    let pt = t("--- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+hi\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => { return p.files[0].is_new && !p.files[0].is_delete }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_git_rename_without_hunks() -> bool {
+    let pt = t("diff --git a/old name b/new name\nsimilarity index 100%\nrename from old name\nrename to new name\ndiff --git a/z b/z\n--- a/z\n+++ b/z\n@@ -1 +1 @@\n-x\n+y\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            if len(p.files) != 2 {
+                return false
+            }
+            let f = &p.files[0]
+            let g = &p.files[1]
+            return f.is_rename && name_is(&f.old_name, "old name") && name_is(&f.new_name, "new name") && f.hunk_start == f.hunk_end && !g.is_rename && g.hunk_end == 1
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_git_copy_and_quoted_rename() -> bool {
+    let pt = t("diff --git a/x b/y\ncopy from x\ncopy to \"y\\t\"\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            let f = &p.files[0]
+            return f.is_copy && !f.is_rename && name_is(&f.old_name, "x") && name_is(&f.new_name, "y\t")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_git_bad_rename_name() -> bool {
+    return same(&perr("diff --git a/x b/y\nrename from \"x\n"), "line 2: malformed quoted file name")
+}
+
+fn test_parse_git_binary() -> bool {
+    let pt = t("diff --git a/img.png b/img.png\nindex 1..2 100644\nBinary files a/img.png and b/img.png differ\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => { return p.files[0].is_binary && p.files[0].hunk_start == p.files[0].hunk_end }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_git_names_from_diff_line() -> bool {
+    let pt = t("diff --git a/dir/a b c.txt b/dir/a b c.txt\nold mode 100644\nnew mode 100755\ndiff --git \"a/q\\\"\" \"b/q\\\"\"\nnew mode 100755\ndiff --git a/x b/y\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            if len(p.files) != 3 {
+                return false
+            }
+            let f = &p.files[0]
+            let g = &p.files[1]
+            let h = &p.files[2]
+            // The third line's names differ, so they cannot be told apart.
+            return name_is(&f.old_name, "a/dir/a b c.txt") && name_is(&f.new_name, "b/dir/a b c.txt") && name_is(&g.old_name, "a/q\"") && name_is(&g.new_name, "b/q\"") && len(h.old_name) == 0 && len(h.new_name) == 0
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_hunks_without_file_header() -> bool {
+    let pt = t("@@ -1 +1 @@\n-x\n+y\n@@ -3 +3 @@\n-p\n+q\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            let f = &p.files[0]
+            return len(p.files) == 1 && len(f.old_name) == 0 && f.hunk_end == 2 && f.header_line == 1
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_no_newline_markers() -> bool {
+    let pt = t("--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+c\n\\ No newline at end of file\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => { return same(&kinds_text(&p, &pt), " a|-b$|+c$|") }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_no_newline_marker_in_other_words() -> bool {
+    // Localised versions of diff word the notice differently.
+    let pt = t("--- a\n+++ b\n@@ -1 +1 @@\n-b\n+c\n\\ Kein Zeilenumbruch am Dateiende\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => { return same(&kinds_text(&p, &pt), "-b|+c$|") }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_empty_line_is_empty_context() -> bool {
+    let pt = t("--- a\n+++ b\n@@ -1,3 +1,3 @@\n a\n\n-b\n+c\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => { return same(&kinds_text(&p, &pt), " a| |-b|+c|") && p.lines[1].start == p.lines[1].end }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_header_like_lines_inside_hunk_are_data() -> bool {
+    let pt = t("--- a\n+++ b\n@@ -1,2 +1,2 @@\n--- x\n-@@ -1 +1 @@\n+++ y\n+diff --git a/x b/x\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => { return len(p.files) == 1 && same(&kinds_text(&p, &pt), "--- x|-@@ -1 +1 @@|+++ y|+diff --git a/x b/x|") }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_minus_line_without_plus_line_is_skipped() -> bool {
+    let pt = t("--- not a header\nsome text\n--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y\n--- trailing\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            let f = &p.files[0]
+            return len(p.files) == 1 && name_is(&f.old_name, "a") && f.header_line == 3
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_file_without_hunks() -> bool {
+    let pt = t("--- a\n+++ b\nOnly in dir: x\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => { return len(p.files) == 1 && len(p.hunks) == 0 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_crlf_content() -> bool {
+    let pt = t("--- a\n+++ b\n@@ -1 +1 @@\n-x\r\n+y\r\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => { return same(&kinds_text(&p, &pt), "-x\r|+y\r|") }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_last_line_without_newline() -> bool {
+    let pt = t("--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y")
+    match fault::parse_patch(&pt) {
+        Ok(p) => { return same(&kinds_text(&p, &pt), "-x|+y|") }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_binary_content() -> bool {
+    var pt = t("--- a\n+++ b\n@@ -1 +1 @@\n-")
+    push(pt, 0)
+    push(pt, 255)
+    std::append_str(&mut pt, "\n+ok\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => { return p.lines[0].end - p.lines[0].start == 2 && pt[p.lines[0].start] == 0 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_error_bad_hunk_header() -> bool {
+    return same(&perr("--- a\n+++ b\n@@ -1 @@\n-x\n"), "line 3: malformed hunk header") && same(&perr("@@ -x,1 +1 @@\n"), "line 1: malformed hunk header") && same(&perr("@@ -1,2 +1,2\n"), "line 1: malformed hunk header") && same(&perr("@@ -1, +1 @@\n"), "line 1: malformed hunk header") && same(&perr("@@ -1 1 @@\n"), "line 1: malformed hunk header") && same(&perr("@@ -1 +1,x @@\n"), "line 1: malformed hunk header")
+}
+
+fn test_parse_error_number_too_large() -> bool {
+    return same(&perr("@@ -2147483648 +1 @@\n"), "line 1: malformed hunk header") && same(&perr("@@ -1,99999999999999999999999 +1 @@\n"), "line 1: malformed hunk header") && same(&perr("@@ -2147483647,0 +2147483647,0 @@\n"), "ok")
+}
+
+fn test_parse_error_bad_hunk_line() -> bool {
+    return same(&perr("--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\nxyz\n"), "line 5: unexpected line in hunk")
+}
+
+fn test_parse_error_count_mismatch() -> bool {
+    // The header promises one old line and two new ones; a second `-` line
+    // has no room.
+    return same(&perr("@@ -1 +1,2 @@\n-a\n-b\n+c\n"), "line 3: unexpected line in hunk") && same(&perr("@@ -1,2 +1 @@\n+a\n+b\n"), "line 3: unexpected line in hunk") && same(&perr("@@ -1,2 +1 @@\n a\n b\n"), "line 3: unexpected line in hunk")
+}
+
+fn test_parse_error_truncated() -> bool {
+    return same(&perr("--- a\n+++ b\n@@ -1,3 +1,3 @@\n a\n-b\n"), "line 6: patch ends in the middle of a hunk") && same(&perr("@@ -1 +1 @@\n"), "line 2: patch ends in the middle of a hunk")
+}
+
+fn test_parse_error_stray_no_newline() -> bool {
+    return same(&perr("@@ -1 +1 @@\n\\ No newline at end of file\n-a\n+b\n"), "line 2: \"no newline\" notice without a line before it")
+}
+
+fn test_parse_error_kind_and_line() -> bool {
+    match fault::parse_patch(&t("x\ny\n@@ nonsense\n@@ -a\n")) {
+        Ok(p) => { return false }
+        Err(e) => {
+            match e.kind {
+                BadHunkHeader => { return e.line == 4 }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_parse_combined_diff_is_skipped() -> bool {
+    match fault::parse_patch(&t("--- a\n+++ b\n@@@ -1,2 -1,2 +1,2 @@@\n  a\n- b\n -c\n")) {
+        Ok(p) => { return len(p.files) == 1 && len(p.hunks) == 0 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_parse_what_unified_diff_writes() -> bool {
+    let pt = ud("a\nb\nc\nd\n", "a\nB\nc\nd\ne", 1)
+    match fault::parse_patch(&pt) {
+        Ok(p) => { return len(p.files) == 1 && len(p.hunks) == 1 && same(&kinds_text(&p, &pt), " a|-b|+B| c| d|+e$|") }
+        Err(e) => { return false }
+    }
+}
+
+fn test_strip_path() -> bool {
+    var out: bytes = seq_new()
+    let a = fault::strip_path(&t("a/src/x.c"), 1, &mut out)
+    push(out, '|')
+    let b = fault::strip_path(&t("a/src/x.c"), 0, &mut out)
+    push(out, '|')
+    let c = fault::strip_path(&t("a//src/x.c"), 2, &mut out)
+    push(out, '|')
+    let d = fault::strip_path(&t("a/src/x.c"), 3, &mut out)
+    let e = fault::strip_path(&t("x.c"), -1, &mut out)
+    let f = fault::strip_path(&t(""), 0, &mut out)
+    return a && b && c && !d && !e && f && same(&out, "src/x.c|a/src/x.c|x.c|")
+}
+
+// ---------------------------------------------------------------------------
+// Applying patches
+// ---------------------------------------------------------------------------
+
+fn test_apply_exact() -> bool {
+    let p = "--- a\n+++ b\n@@ -1,3 +1,3 @@\n a\n-b\n+x\n c\n"
+    return same(&patched("a\nb\nc\n", &p, &exact()), "a\nx\nc\n") && same(&outcome("a\nb\nc\n", &p, &exact()), "A1")
+}
+
+fn test_apply_report_counts() -> bool {
+    let pt = t("@@ -1 +1 @@\n-a\n+A\n@@ -3 +3 @@\n-zzz\n+Z\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            var out: bytes = seq_new()
+            let r = fault::apply_patch(&t("a\nb\nc\n"), &pt, &p, 0, &fault::apply_options(), &mut out)
+            return r.applied == 1 && r.rejected == 1 && r.already_applied == 0 && len(r.hunks) == 2 && same(&out, "A\nb\nc\n")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_apply_default_options() -> bool {
+    let o = fault::apply_options()
+    return o.fuzz == 2 && o.max_offset == -1 && !o.reverse && o.detect_applied
+}
+
+fn test_apply_offset_down() -> bool {
+    let p = "@@ -1,3 +1,3 @@\n a\n-b\n+x\n c\n"
+    return same(&patched("0\n0\na\nb\nc\n", &p, &fault::apply_options()), "0\n0\na\nx\nc\n") && same(&outcome("0\n0\na\nb\nc\n", &p, &fault::apply_options()), "A3+2")
+}
+
+fn test_apply_offset_up() -> bool {
+    let p = "@@ -4,3 +4,3 @@\n a\n-b\n+x\n c\n"
+    return same(&patched("9\na\nb\nc\n", &p, &fault::apply_options()), "9\na\nx\nc\n") && same(&outcome("9\na\nb\nc\n", &p, &fault::apply_options()), "A2-2")
+}
+
+// The same lines occur twice, equally far from the stated place: the later
+// one is tried first, as in patch.
+fn test_apply_prefers_later_place_at_equal_distance() -> bool {
+    let p = "@@ -3,1 +3,1 @@\n-b\n+x\n"
+    return same(&patched("a\nb\nc\nb\n", &p, &fault::apply_options()), "a\nb\nc\nx\n")
+}
+
+fn test_apply_nearest_place_wins() -> bool {
+    let p = "@@ -2,1 +2,1 @@\n-b\n+x\n"
+    return same(&patched("b\n1\n2\n3\n4\nb\n", &p, &fault::apply_options()), "x\n1\n2\n3\n4\nb\n")
+}
+
+fn test_apply_exact_refuses_offset() -> bool {
+    let p = "@@ -1,3 +1,3 @@\n a\n-b\n+x\n c\n"
+    return same(&patched("0\na\nb\nc\n", &p, &exact()), "0\na\nb\nc\n") && same(&outcome("0\na\nb\nc\n", &p, &exact()), "R")
+}
+
+fn test_apply_max_offset() -> bool {
+    let p = "@@ -2,3 +2,3 @@\n a\n-b\n+x\n c\n"
+    var o = fault::apply_options()
+    o.max_offset = 2
+    return same(&outcome("0\n0\n0\na\nb\nc\n", &p, &o), "A4+2") && same(&outcome("0\n0\n0\n0\na\nb\nc\n", &p, &o), "R")
+}
+
+fn test_apply_fuzz_one() -> bool {
+    // The first context line has changed in the file.
+    let p = "@@ -1,5 +1,5 @@\n a\n b\n-c\n+X\n d\n e\n"
+    return same(&patched("A\nb\nc\nd\ne\n", &p, &fault::apply_options()), "A\nb\nX\nd\ne\n") && same(&outcome("A\nb\nc\nd\ne\n", &p, &fault::apply_options()), "A1~1")
+}
+
+fn test_apply_fuzz_two() -> bool {
+    let p = "@@ -1,7 +1,7 @@\n a\n b\n c\n-d\n+X\n e\n f\n g\n"
+    return same(&patched("a\nB\nc\nd\ne\nF\ng\n", &p, &fault::apply_options()), "a\nB\nc\nX\ne\nF\ng\n") && same(&outcome("a\nB\nc\nd\ne\nF\ng\n", &p, &fault::apply_options()), "A1~2")
+}
+
+fn test_apply_fuzz_limit() -> bool {
+    let p = "@@ -1,7 +1,7 @@\n a\n b\n c\n-d\n+X\n e\n f\n g\n"
+    var o = fault::apply_options()
+    o.fuzz = 1
+    if !same(&outcome("a\nB\nc\nd\ne\nF\ng\n", &p, &o), "R") {
+        return false
+    }
+    o.fuzz = 0
+    return same(&outcome("A\nb\nc\nd\ne\nf\ng\n", &p, &o), "R")
+}
+
+fn test_apply_fuzz_never_exceeds_context() -> bool {
+    // The line to remove is not there; fuzz may only drop context.
+    let p = "@@ -1,3 +1,3 @@\n a\n-b\n+x\n c\n"
+    var o = fault::apply_options()
+    o.fuzz = 9
+    return same(&outcome("a\nQ\nc\n", &p, &o), "R") && same(&patched("a\nQ\nc\n", &p, &o), "a\nQ\nc\n")
+}
+
+fn test_apply_fuzz_with_offset() -> bool {
+    let p = "@@ -1,5 +1,5 @@\n a\n b\n-c\n+X\n d\n e\n"
+    return same(&outcome("0\n0\n0\nA\nb\nc\nd\ne\n", &p, &fault::apply_options()), "A4+3~1")
+}
+
+fn test_apply_rejected_leaves_text() -> bool {
+    let p = "@@ -1,3 +1,3 @@\n a\n-b\n+x\n c\n"
+    return same(&patched("p\nq\nr\n", &p, &fault::apply_options()), "p\nq\nr\n") && same(&outcome("p\nq\nr\n", &p, &fault::apply_options()), "R")
+}
+
+fn test_apply_offset_carries_to_next_hunk() -> bool {
+    let p = "@@ -1,3 +1,3 @@\n z\n-a\n+A\n b\n@@ -7,2 +7,2 @@\n f\n-g\n+G\n"
+    return same(&outcome("0\n0\nz\na\nb\nc\nd\ne\nf\ng\n", &p, &fault::apply_options()), "A3+2 A9+2") && same(&patched("0\n0\nz\na\nb\nc\nd\ne\nf\ng\n", &p, &fault::apply_options()), "0\n0\nz\nA\nb\nc\nd\ne\nf\nG\n")
+}
+
+// `line` is the place in the patched text: the first hunk added two lines.
+fn test_apply_line_is_in_patched_text() -> bool {
+    let p = "@@ -1,2 +1,4 @@\n a\n+1\n+2\n b\n@@ -3 +5 @@\n-c\n+C\n"
+    return same(&outcome("a\nb\nc\n", &p, &fault::apply_options()), "A1 A5") && same(&patched("a\nb\nc\n", &p, &fault::apply_options()), "a\n1\n2\nb\nC\n")
+}
+
+fn test_apply_second_hunk_rejected_first_kept() -> bool {
+    let p = "@@ -1 +1 @@\n-a\n+A\n@@ -3 +3 @@\n-nope\n+C\n"
+    return same(&patched("a\nb\nc\n", &p, &fault::apply_options()), "A\nb\nc\n") && same(&outcome("a\nb\nc\n", &p, &fault::apply_options()), "A1 R")
+}
+
+fn test_apply_hunks_must_be_in_order() -> bool {
+    // The second hunk's lines lie before the first hunk's.
+    let p = "@@ -3 +3 @@\n-c\n+C\n@@ -1 +1 @@\n-a\n+A\n"
+    return same(&outcome("a\nb\nc\na\n", &p, &fault::apply_options()), "A3 A4+3") && same(&outcome("a\nb\nc\n", &p, &fault::apply_options()), "A3 R") && same(&patched("a\nb\nc\n", &p, &fault::apply_options()), "a\nb\nC\n")
+}
+
+fn test_apply_reverse() -> bool {
+    let p = "@@ -1,3 +1,4 @@\n a\n-b\n+x\n+y\n c\n"
+    var o = fault::apply_options()
+    o.reverse = true
+    return same(&patched("a\nx\ny\nc\n", &p, &o), "a\nb\nc\n") && same(&outcome("a\nx\ny\nc\n", &p, &o), "A1")
+}
+
+fn test_apply_reverse_uses_new_line_numbers() -> bool {
+    let p = "@@ -1,0 +2,2 @@\n+x\n+y\n@@ -5 +7 @@\n-e\n+E\n"
+    var o = exact()
+    o.reverse = true
+    return same(&patched("a\nx\ny\nb\nc\nd\nE\n", &p, &o), "a\nb\nc\nd\ne\n")
+}
+
+fn test_apply_already_applied() -> bool {
+    let p = "@@ -1,3 +1,3 @@\n a\n-b\n+x\n c\n"
+    return same(&outcome("a\nx\nc\n", &p, &fault::apply_options()), "S1") && same(&patched("a\nx\nc\n", &p, &fault::apply_options()), "a\nx\nc\n")
+}
+
+fn test_apply_already_applied_counts() -> bool {
+    let pt = t("@@ -1,2 +1,2 @@\n-a\n+A\n b\n@@ -4,2 +4,3 @@\n d\n+n\n e\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            var out: bytes = seq_new()
+            // The first hunk is already in the text; the second is not.
+            let r = fault::apply_patch(&t("A\nb\nc\nd\ne\n"), &pt, &p, 0, &fault::apply_options(), &mut out)
+            return r.already_applied == 1 && r.applied == 1 && r.rejected == 0 && same(&out, "A\nb\nc\nd\nn\ne\n")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_apply_detection_off() -> bool {
+    let p = "@@ -1,3 +1,3 @@\n a\n-b\n+x\n c\n"
+    var o = fault::apply_options()
+    o.detect_applied = false
+    return same(&outcome("a\nx\nc\n", &p, &o), "R")
+}
+
+fn test_apply_already_applied_shifts_later_hunks() -> bool {
+    // The first hunk (adding two lines) is already there, so the second is
+    // found two lines further down than its header says, which is exactly
+    // where an applied first hunk puts it.
+    let p = "@@ -1,2 +1,4 @@\n a\n+1\n+2\n b\n@@ -4 +6 @@\n-d\n+D\n"
+    return same(&patched("a\n1\n2\nb\nc\nd\n", &p, &fault::apply_options()), "a\n1\n2\nb\nc\nD\n") && same(&outcome("a\n1\n2\nb\nc\nd\n", &p, &fault::apply_options()), "S1 A6+2")
+}
+
+fn test_apply_create_from_empty() -> bool {
+    let p = "--- /dev/null\n+++ b\n@@ -0,0 +1,2 @@\n+x\n+y\n"
+    return same(&patched("", &p, &exact()), "x\ny\n") && same(&outcome("", &p, &exact()), "A1")
+}
+
+fn test_apply_delete_everything() -> bool {
+    let p = "@@ -1,2 +0,0 @@\n-x\n-y\n"
+    return same(&patched("x\ny\n", &p, &exact()), "") && same(&outcome("x\ny\n", &p, &exact()), "A1")
+}
+
+fn test_apply_insert_without_context() -> bool {
+    let p = "@@ -2,0 +3 @@\n+n\n"
+    return same(&patched("a\nb\nc\n", &p, &exact()), "a\nb\nn\nc\n") && same(&outcome("a\nb\nc\n", &p, &exact()), "A3")
+}
+
+fn test_apply_insert_without_context_past_end() -> bool {
+    // GNU patch appends when the stated place is past the end.
+    let p = "@@ -9,0 +10 @@\n+n\n"
+    return same(&patched("a\nb\n", &p, &fault::apply_options()), "a\nb\nn\n")
+}
+
+fn test_apply_delete_without_context() -> bool {
+    let p = "@@ -2 +1,0 @@\n-b\n"
+    return same(&patched("a\nb\nc\n", &p, &exact()), "a\nc\n")
+}
+
+fn test_apply_adds_missing_final_newline() -> bool {
+    let p = "@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+b\n"
+    return same(&patched("a\nb", &p, &exact()), "a\nb\n") && same(&outcome("a\nb\n", &p, &exact()), "S1")
+}
+
+fn test_apply_removes_final_newline() -> bool {
+    let p = "@@ -1,2 +1,2 @@\n a\n-b\n+b\n\\ No newline at end of file\n"
+    return same(&patched("a\nb\n", &p, &exact()), "a\nb")
+}
+
+fn test_apply_no_newline_line_must_match_exactly() -> bool {
+    // The patch says the old last line had no newline; this file's has one.
+    let p = "@@ -1 +1 @@\n-b\n\\ No newline at end of file\n+c\n"
+    var o = exact()
+    o.detect_applied = false
+    return same(&outcome("b\n", &p, &o), "R") && same(&outcome("b", &p, &o), "A1")
+}
+
+// Lines are never glued together: an unterminated line that ends up before
+// another line gets its newline.
+fn test_apply_never_joins_lines() -> bool {
+    // The context line `a` has a newline in the patch and none in the text,
+    // so the first hunk needs fuzz.
+    let p = "@@ -1 +1,2 @@\n a\n+b\n"
+    let q = "@@ -0,0 +1 @@\n+first\n\\ No newline at end of file\n"
+    return same(&patched("a", &p, &fault::apply_options()), "a\nb\n") && same(&patched("x\n", &q, &fault::apply_options()), "first\nx\n")
+}
+
+fn no_fuzz() -> ApplyOptions {
+    var o = fault::apply_options()
+    o.fuzz = 0
+    return o
+}
+
+// A hunk with no context before it belongs at the start of the file, and
+// without fuzz is not looked for elsewhere. With fuzz it is.
+fn test_apply_start_of_file_anchor() -> bool {
+    let p = "@@ -1,3 +1,3 @@\n-a\n+A\n b\n c\n"
+    return same(&outcome("a\nb\nc\n", &p, &no_fuzz()), "A1") && same(&outcome("0\na\nb\nc\n", &p, &no_fuzz()), "R") && same(&outcome("0\na\nb\nc\n", &p, &fault::apply_options()), "A2+1~2")
+}
+
+// Likewise a hunk with no context after it belongs at the end.
+fn test_apply_end_of_file_anchor() -> bool {
+    let p = "@@ -1,3 +1,3 @@\n a\n b\n-c\n+C\n"
+    return same(&outcome("a\nb\nc\n", &p, &no_fuzz()), "A1") && same(&outcome("a\nb\nc\nd\n", &p, &no_fuzz()), "R") && same(&outcome("0\n0\na\nb\nc\n", &p, &no_fuzz()), "A3+2") && same(&outcome("a\nb\nc\nd\n", &p, &fault::apply_options()), "A1~2")
+}
+
+fn test_apply_context_kept_from_file_under_fuzz() -> bool {
+    let p = "@@ -1,5 +1,5 @@\n one\n two\n-three\n+THREE\n four\n five\n"
+    return same(&patched("ONE\ntwo\nthree\nfour\nFIVE\n", &p, &fault::apply_options()), "ONE\ntwo\nTHREE\nfour\nFIVE\n")
+}
+
+fn test_apply_file_index() -> bool {
+    let pt = t("--- a/one\n+++ b/one\n@@ -1 +1 @@\n-x\n+y\n--- a/two\n+++ b/two\n@@ -1 +1 @@\n-p\n+q\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            var out: bytes = seq_new()
+            let r = fault::apply_patch(&t("p\n"), &pt, &p, 1, &exact(), &mut out)
+            return r.applied == 1 && len(r.hunks) == 1 && same(&out, "q\n")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_apply_file_index_out_of_range() -> bool {
+    let pt = t("@@ -1 +1 @@\n-x\n+y\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            var out: bytes = seq_new()
+            let r = fault::apply_patch(&t("x\n"), &pt, &p, 1, &exact(), &mut out)
+            let r2 = fault::apply_patch(&t("x\n"), &pt, &p, -1, &exact(), &mut out)
+            return len(r.hunks) == 0 && len(r2.hunks) == 0 && r.rejected == 0 && same(&out, "x\nx\n")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_apply_appends_to_existing_output() -> bool {
+    let pt = t("@@ -1 +1 @@\n-x\n+y\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            var out = t("keep")
+            let r = fault::apply_patch(&t("x\n"), &pt, &p, 0, &exact(), &mut out)
+            return same(&out, "keepy\n")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_apply_crlf_lines() -> bool {
+    let p = "@@ -1,2 +1,2 @@\n a\r\n-b\r\n+c\r\n"
+    return same(&patched("a\r\nb\r\n", &p, &exact()), "a\r\nc\r\n") && same(&outcome("a\nb\n", &p, &exact()), "R")
+}
+
+fn test_apply_inconsistent_patch_struct_does_not_trap() -> bool {
+    let pt = t("@@ -1 +1 @@\n-x\n+y\n")
+    match fault::parse_patch(&pt) {
+        Ok(p) => {
+            var q = Patch { files: seq_new(), hunks: seq_new(), lines: seq_new() }
+            push(q.files, fault::FilePatch { old_name: seq_new(), new_name: seq_new(), hunk_start: -3, hunk_end: 99, header_line: 1, old_mode: -1, new_mode: -1, is_new: false, is_delete: false, is_rename: false, is_copy: false, is_binary: false })
+            push(q.hunks, fault::PatchHunk { old_start: -7, old_count: 5, new_start: 2147483647, new_count: 5, line_start: -1, line_end: 50, header_line: 1, section: Span { start: 0, end: 0 } })
+            push(q.lines, fault::PatchLine { kind: PatchLineKind::Removed, start: -4, end: 900, no_newline: false })
+            push(q.lines, fault::PatchLine { kind: PatchLineKind::Added, start: 5, end: 2, no_newline: true })
+            var out: bytes = seq_new()
+            let r = fault::apply_patch(&t("x\n"), &pt, &q, 0, &fault::apply_options(), &mut out)
+            var o = fault::apply_options()
+            o.reverse = true
+            o.fuzz = -5
+            let r2 = fault::apply_patch(&t("x\n"), &pt, &q, 0, &o, &mut out)
+            return len(r.hunks) == 1 && len(r2.hunks) == 1
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_diff_then_patch_round_trip() -> bool {
+    let a = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n"
+    let b = "one\n2\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven"
+    let p = ud(&a, &b, 3)
+    match fault::parse_patch(&p) {
+        Ok(pp) => {
+            var fwd: bytes = seq_new()
+            let r = fault::apply_patch(&t(&a), &p, &pp, 0, &exact(), &mut fwd)
+            var o = exact()
+            o.reverse = true
+            var back: bytes = seq_new()
+            let r2 = fault::apply_patch(&t(&b), &p, &pp, 0, &o, &mut back)
+            return r.rejected == 0 && r2.rejected == 0 && same(&fwd, &b) && same(&back, &a)
+        }
+        Err(e) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Three-way merge
+// ---------------------------------------------------------------------------
+
+fn test_merge_all_identical() -> bool {
+    return same(&merged("a\nb\n", "a\nb\n", "a\nb\n"), "a\nb\n") && conflicts("a\nb\n", "a\nb\n", "a\nb\n") == 0
+}
+
+fn test_merge_all_empty() -> bool {
+    return same(&merged("", "", ""), "") && conflicts("", "", "") == 0
+}
+
+fn test_merge_only_ours_changed() -> bool {
+    return same(&merged("a\nb\nc\n", "a\nX\nc\n", "a\nb\nc\n"), "a\nX\nc\n")
+}
+
+fn test_merge_only_theirs_changed() -> bool {
+    return same(&merged("a\nb\nc\n", "a\nb\nc\n", "a\nb\nY\n"), "a\nb\nY\n")
+}
+
+fn test_merge_both_changed_apart() -> bool {
+    return same(&merged("a\nb\nc\nd\ne\n", "A\nb\nc\nd\ne\n", "a\nb\nc\nd\nE\n"), "A\nb\nc\nd\nE\n") && conflicts("a\nb\nc\nd\ne\n", "A\nb\nc\nd\ne\n", "a\nb\nc\nd\nE\n") == 0
+}
+
+fn test_merge_insertions_on_both_sides() -> bool {
+    return same(&merged("a\nb\nc\nd\n", "a\n1\nb\nc\nd\n", "a\nb\nc\n2\nd\n"), "a\n1\nb\nc\n2\nd\n")
+}
+
+fn test_merge_deletions_on_both_sides() -> bool {
+    return same(&merged("a\nb\nc\nd\ne\n", "a\nc\nd\ne\n", "a\nb\nc\nd\n"), "a\nc\nd\n")
+}
+
+fn test_merge_same_change_taken_once() -> bool {
+    return same(&merged("a\nb\nc\n", "a\nX\nc\n", "a\nX\nc\n"), "a\nX\nc\n") && conflicts("a\nb\nc\n", "a\nX\nc\n", "a\nX\nc\n") == 0
+}
+
+fn test_merge_same_insertion_taken_once() -> bool {
+    return same(&merged("a\nb\n", "a\nn\nb\n", "a\nn\nb\n"), "a\nn\nb\n")
+}
+
+fn test_merge_same_deletion_taken_once() -> bool {
+    return same(&merged("a\nb\nc\n", "a\nc\n", "a\nc\n"), "a\nc\n")
+}
+
+fn test_merge_conflict() -> bool {
+    return same(&merged("a\nb\nc\n", "a\nX\nc\n", "a\nY\nc\n"), "a\n<<<<<<< O\nX\n=======\nY\n>>>>>>> T\nc\n") && conflicts("a\nb\nc\n", "a\nX\nc\n", "a\nY\nc\n") == 1
+}
+
+fn test_merge_conflict_diff3() -> bool {
+    return same(&merged3("a\nb\nc\n", "a\nX\nc\n", "a\nY\nc\n"), "a\n<<<<<<< O\nX\n||||||| B\nb\n=======\nY\n>>>>>>> T\nc\n")
+}
+
+fn test_merge_conflict_without_labels() -> bool {
+    var out: bytes = seq_new()
+    var o = fault::merge_options()
+    let c = fault::merge(&t("b\n"), &t("X\n"), &t("Y\n"), &o, &mut out)
+    o.diff3 = true
+    var out3: bytes = seq_new()
+    let c3 = fault::merge(&t("b\n"), &t("X\n"), &t("Y\n"), &o, &mut out3)
+    return c == 1 && c3 == 1 && same(&out, "<<<<<<<\nX\n=======\nY\n>>>>>>>\n") && same(&out3, "<<<<<<<\nX\n|||||||\nb\n=======\nY\n>>>>>>>\n")
+}
+
+fn test_merge_marker_size() -> bool {
+    var o = labelled(false)
+    o.marker_size = 3
+    var out: bytes = seq_new()
+    let c = fault::merge(&t("b\n"), &t("X\n"), &t("Y\n"), &o, &mut out)
+    o.marker_size = 0
+    var out0: bytes = seq_new()
+    let c0 = fault::merge(&t("b\n"), &t("X\n"), &t("Y\n"), &o, &mut out0)
+    return same(&out, "<<< O\nX\n===\nY\n>>> T\n") && same(&out0, "<<<<<<< O\nX\n=======\nY\n>>>>>>> T\n")
+}
+
+fn test_merge_delete_against_change_conflicts() -> bool {
+    return same(&merged("a\nb\nc\n", "a\nc\n", "a\nB\nc\n"), "a\n<<<<<<< O\n=======\nB\n>>>>>>> T\nc\n") && same(&merged3("a\nb\nc\n", "a\nc\n", "a\nB\nc\n"), "a\n<<<<<<< O\n||||||| B\nb\n=======\nB\n>>>>>>> T\nc\n")
+}
+
+// Changes to neighbouring lines, with no unchanged line between, conflict.
+fn test_merge_adjacent_changes_conflict() -> bool {
+    return same(&merged("a\nb\nc\nd\n", "a\nB\nc\nd\n", "a\nb\nC\nd\n"), "a\n<<<<<<< O\nB\nc\n=======\nb\nC\n>>>>>>> T\nd\n") && conflicts("a\nb\nc\nd\n", "a\nB\nc\nd\n", "a\nb\nC\nd\n") == 1
+}
+
+// One unchanged line between the changes is enough to keep them apart.
+fn test_merge_changes_one_line_apart_merge() -> bool {
+    return same(&merged("a\nb\nc\nd\ne\n", "a\nB\nc\nd\ne\n", "a\nb\nc\nD\ne\n"), "a\nB\nc\nD\ne\n")
+}
+
+fn test_merge_both_add_at_end() -> bool {
+    return same(&merged("a\n", "a\nx\n", "a\ny\n"), "a\n<<<<<<< O\nx\n=======\ny\n>>>>>>> T\n")
+}
+
+fn test_merge_both_add_to_empty_base() -> bool {
+    return same(&merged("", "x\n", "y\n"), "<<<<<<< O\nx\n=======\ny\n>>>>>>> T\n") && same(&merged("", "x\n", "x\n"), "x\n") && same(&merged("", "x\n", ""), "x\n")
+}
+
+fn test_merge_one_side_deletes_everything() -> bool {
+    return same(&merged("a\nb\n", "", "a\nb\n"), "") && same(&merged("a\nb\n", "a\nb\n", ""), "")
+}
+
+// Refining: the sides share their first and last lines, so only the middle
+// stays between the markers.
+fn test_merge_refines_conflict() -> bool {
+    return same(&merged("a\nz\n", "a\n1\nX\n2\nz\n", "a\n1\nY\n2\nz\n"), "a\n1\n<<<<<<< O\nX\n=======\nY\n>>>>>>> T\n2\nz\n")
+}
+
+fn test_merge_without_refining() -> bool {
+    var o = labelled(false)
+    o.refine = false
+    var out: bytes = seq_new()
+    let c = fault::merge(&t("a\nz\n"), &t("a\n1\nX\n2\nz\n"), &t("a\n1\nY\n2\nz\n"), &o, &mut out)
+    return c == 1 && same(&out, "a\n<<<<<<< O\n1\nX\n2\n=======\n1\nY\n2\n>>>>>>> T\nz\n")
+}
+
+fn test_merge_diff3_is_not_refined() -> bool {
+    return same(&merged3("a\nz\n", "a\n1\nX\n2\nz\n", "a\n1\nY\n2\nz\n"), "a\n<<<<<<< O\n1\nX\n2\n||||||| B\n=======\n1\nY\n2\n>>>>>>> T\nz\n")
+}
+
+// Refining splits this conflict in two, but the pieces are only two lines
+// apart, so they are joined again.
+fn test_merge_close_conflicts_are_joined() -> bool {
+    return same(&merged("s\ne\n", "s\nA\nm1\nm2\nB\ne\n", "s\nC\nm1\nm2\nD\ne\n"), "s\n<<<<<<< O\nA\nm1\nm2\nB\n=======\nC\nm1\nm2\nD\n>>>>>>> T\ne\n") && conflicts("s\ne\n", "s\nA\nm1\nm2\nB\ne\n", "s\nC\nm1\nm2\nD\ne\n") == 1
+}
+
+// Four lines with letters between the pieces keep them apart.
+fn test_merge_distant_conflicts_stay_apart() -> bool {
+    return same(&merged("s\ne\n", "s\nA\nm1\nm2\nm3\nm4\nB\ne\n", "s\nC\nm1\nm2\nm3\nm4\nD\ne\n"), "s\n<<<<<<< O\nA\n=======\nC\n>>>>>>> T\nm1\nm2\nm3\nm4\n<<<<<<< O\nB\n=======\nD\n>>>>>>> T\ne\n") && conflicts("s\ne\n", "s\nA\nm1\nm2\nm3\nm4\nB\ne\n", "s\nC\nm1\nm2\nm3\nm4\nD\ne\n") == 2
+}
+
+// The same, but the four lines between hold no letter or digit: joined.
+fn test_merge_conflicts_joined_across_blank_lines() -> bool {
+    return conflicts("s\ne\n", "s\nA\n\n}\n\n{\nB\ne\n", "s\nC\n\n}\n\n{\nD\ne\n") == 1
+}
+
+fn test_merge_two_separate_conflicts() -> bool {
+    return conflicts("a\nb\nc\nd\ne\nf\ng\nh\ni\n", "a\nB1\nc\nd\ne\nf\ng\nH1\ni\n", "a\nB2\nc\nd\ne\nf\ng\nH2\ni\n") == 2
+}
+
+fn test_merge_conflict_and_clean_change() -> bool {
+    return same(&merged("a\nb\nc\nd\ne\nf\ng\n", "a\nX\nc\nd\ne\nf\nG\n", "a\nY\nc\nd\ne\nf\ng\n"), "a\n<<<<<<< O\nX\n=======\nY\n>>>>>>> T\nc\nd\ne\nf\nG\n")
+}
+
+fn test_merge_missing_newline_inside_conflict() -> bool {
+    // The marker lines still start on their own lines.
+    return same(&merged("a\nb", "a\nX", "a\nY"), "a\n<<<<<<< O\nX\n=======\nY\n>>>>>>> T\n")
+}
+
+fn test_merge_missing_newline_preserved_when_clean() -> bool {
+    return same(&merged("a\nb\nc", "A\nb\nc", "a\nb\nc"), "A\nb\nc") && same(&merged("a\nb\nc", "a\nb\nc", "A\nb\nc"), "A\nb\nc")
+}
+
+fn test_merge_newline_added_by_one_side() -> bool {
+    return same(&merged("a\nb", "a\nb\n", "a\nb"), "a\nb\n") && same(&merged("a\nb", "a\nb", "a\nb\n"), "a\nb\n")
+}
+
+fn test_merge_crlf_markers() -> bool {
+    return same(&merged("a\r\nb\r\nc\r\n", "a\r\nX\r\nc\r\n", "a\r\nY\r\nc\r\n"), "a\r\n<<<<<<< O\r\nX\r\n=======\r\nY\r\n>>>>>>> T\r\nc\r\n")
+}
+
+fn test_merge_mixed_eol_uses_lf_markers() -> bool {
+    return same(&merged("a\nb\r\nc\n", "a\nX\r\nc\n", "a\nY\r\nc\n"), "a\n<<<<<<< O\nX\r\n=======\nY\r\n>>>>>>> T\nc\n")
+}
+
+fn test_merge_binary_lines() -> bool {
+    var base: bytes = seq_new()
+    push(base, 0)
+    push(base, 255)
+    push(base, '\n')
+    std::append_str(&mut base, "x\n")
+    var ours = std::clone_bytes(&base)
+    std::append_str(&mut ours, "tail\n")
+    var theirs: bytes = seq_new()
+    push(theirs, 0)
+    push(theirs, 254)
+    push(theirs, '\n')
+    std::append_str(&mut theirs, "x\n")
+    var want = std::clone_bytes(&theirs)
+    std::append_str(&mut want, "tail\n")
+    var out: bytes = seq_new()
+    let c = fault::merge(&base, &ours, &theirs, &fault::merge_options(), &mut out)
+    return c == 0 && same_bytes(&out, &want)
+}
+
+fn test_merge_appends_to_existing_output() -> bool {
+    var out = t("keep\n")
+    let c = fault::merge(&t("a\n"), &t("b\n"), &t("a\n"), &fault::merge_options(), &mut out)
+    return same(&out, "keep\nb\n")
+}
+
+fn test_merge_default_options() -> bool {
+    let o = fault::merge_options()
+    return !o.diff3 && o.refine && o.marker_size == 7 && len(o.ours_label) == 0 && len(o.base_label) == 0 && len(o.theirs_label) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Property tests
+// ---------------------------------------------------------------------------
+
+struct Rng {
+    state: i64,
+}
+
+fn rng_next(r: &mut Rng) -> i32 {
+    r.state = r.state * 6364136223846793005 + 1442695040888963407
+    return ((r.state >> 33) & 1073741823) as i32
+}
+
+fn below(r: &mut Rng, n: i32) -> i32 {
+    return rng_next(r) % n
+}
+
+// A random sequence of `n` values under `vocab`.
+fn gen_ids(r: &mut Rng, n: i32, vocab: i32) -> [i32] {
+    var out: [i32] = seq_new()
+    for i in 0..n {
+        push(out, below(r, vocab))
+    }
+    return out
+}
+
+// A copy of `a` with random deletions, insertions and replacements.
+fn mutate(r: &mut Rng, a: &[i32], vocab: i32, rate: i32) -> [i32] {
+    var out: [i32] = seq_new()
+    for x in a {
+        let roll = below(r, 100)
+        if roll < rate {
+            continue
+        }
+        if roll < 2 * rate {
+            push(out, below(r, vocab))
+            continue
+        }
+        if roll < 3 * rate {
+            push(out, below(r, vocab))
+        }
+        push(out, x)
+    }
+    if below(r, 4) == 0 {
+        push(out, below(r, vocab))
+    }
+    return out
+}
+
+// The text with one line `w<id>` per value; the last line has no newline
+// when `open_end`.
+fn render(ids: &[i32], open_end: bool) -> bytes {
+    var out: bytes = seq_new()
+    for x in ids {
+        push(out, 'w')
+        std::append_i64_decimal(&mut out, x as i64)
+        push(out, '\n')
+    }
+    if open_end && len(out) > 0 {
+        let x = pop(out)
+    }
+    return out
+}
+
+// Length of a longest common subsequence, by the textbook O(NM) table.
+fn lcs_len(a: &[i32], b: &[i32]) -> i32 {
+    let m = len(b)
+    var prev: [i32] = seq_new()
+    var cur: [i32] = seq_new()
+    for j in 0..m + 1 {
+        push(prev, 0)
+        push(cur, 0)
+    }
+    for i in 0..len(a) {
+        for j in 0..m {
+            if a[i] == b[j] {
+                cur[j + 1] = prev[j] + 1
+            } else if prev[j + 1] >= cur[j] {
+                cur[j + 1] = prev[j + 1]
+            } else {
+                cur[j + 1] = cur[j]
+            }
+        }
+        for j in 0..m + 1 {
+            prev[j] = cur[j]
+        }
+    }
+    return prev[m]
+}
+
+fn kind_code(k: EditKind) -> i32 {
+    match k {
+        Equal => { return 0 }
+        Delete => { return 1 }
+        Insert => { return 2 }
+        Replace => { return 3 }
+    }
+}
+
+// Checks that `edits` is a well-formed script turning `a` into `b`: in
+// order, without gaps, ranges fitting their kinds, equal ranges really equal,
+// and no two neighbours of one kind.
+fn valid_script(edits: &[Edit], a: &[i32], b: &[i32]) -> bool {
+    var i = 0
+    var j = 0
+    var last = -1
+    for e in edits {
+        if e.a_start != i || e.b_start != j || e.a_end < i || e.b_end < j {
+            return false
+        }
+        let k = kind_code(e.kind)
+        if k == last {
+            return false
+        }
+        last = k
+        let da = e.a_end - e.a_start
+        let db = e.b_end - e.b_start
+        if k == 0 {
+            if da != db || da == 0 {
+                return false
+            }
+            for q in 0..da {
+                if e.a_start + q >= len(a) || e.b_start + q >= len(b) || a[e.a_start + q] != b[e.b_start + q] {
+                    return false
+                }
+            }
+        } else if k == 1 {
+            if da == 0 || db != 0 {
+                return false
+            }
+        } else if k == 2 {
+            if da != 0 || db == 0 {
+                return false
+            }
+        } else if da == 0 || db == 0 {
+            return false
+        }
+        i = e.a_end
+        j = e.b_end
+    }
+    return i == len(a) && j == len(b)
+}
+
+fn widen(a: &[i32]) -> [i64] {
+    var out: [i64] = seq_new()
+    for x in a {
+        push(out, (x as i64) * 4294967311 - 5)
+    }
+    return out
+}
+
+// One random pair: a base sequence and an edited or unrelated second one.
+fn gen_pair_second(r: &mut Rng, a: &[i32], vocab: i32) -> [i32] {
+    if below(r, 8) == 0 {
+        let n = below(r, 30)
+        return gen_ids(r, n, vocab)
+    }
+    let rate = 3 + below(r, 20)
+    return mutate(r, a, vocab, rate)
+}
+
+fn vocab_for(r: &mut Rng) -> i32 {
+    let pick = below(r, 4)
+    if pick == 0 {
+        return 2
+    }
+    if pick == 1 {
+        return 4
+    }
+    if pick == 2 {
+        return 12
+    }
+    return 200
+}
+
+fn test_prop_i64_script_is_valid_and_minimal() -> bool {
+    var r = Rng { state: 1001 }
+    var o = fault::options()
+    o.minimal = true
+    for round in 0..400 {
+        let vocab = vocab_for(&mut r)
+        let a_len = below(&mut r, 40)
+        let a = gen_ids(&mut r, a_len, vocab)
+        let b = gen_pair_second(&mut r, &a, vocab)
+        let edits = fault::diff_i64(&widen(&a), &widen(&b), &o)
+        if !valid_script(&edits, &a, &b) {
+            print(round)
+            return false
+        }
+        let want = len(a) + len(b) - 2 * lcs_len(&a, &b)
+        if fault::edit_distance(&edits) != want {
+            print(round)
+            return false
+        }
+    }
+    return true
+}
+
+fn test_prop_default_script_is_valid_and_near_minimal() -> bool {
+    var r = Rng { state: 1002 }
+    let o = fault::options()
+    var exact_count = 0
+    for round in 0..400 {
+        let vocab = vocab_for(&mut r)
+        let a_len = below(&mut r, 60)
+        let a = gen_ids(&mut r, a_len, vocab)
+        let b = gen_pair_second(&mut r, &a, vocab)
+        let edits = fault::diff_i64(&widen(&a), &widen(&b), &o)
+        if !valid_script(&edits, &a, &b) {
+            print(round)
+            return false
+        }
+        let want = len(a) + len(b) - 2 * lcs_len(&a, &b)
+        let got = fault::edit_distance(&edits)
+        if got < want {
+            print(round)
+            return false
+        }
+        if got == want {
+            exact_count += 1
+        }
+    }
+    // The default heuristics rarely cost anything on inputs this small.
+    return exact_count >= 380
+}
+
+fn test_prop_lines_script_minimal_and_applies() -> bool {
+    var r = Rng { state: 1003 }
+    var o = fault::options()
+    o.minimal = true
+    for round in 0..300 {
+        let vocab = vocab_for(&mut r)
+        let a_len = below(&mut r, 40)
+        let a = gen_ids(&mut r, a_len, vocab)
+        let b = gen_pair_second(&mut r, &a, vocab)
+        let ta = render(&a, false)
+        let tb = render(&b, false)
+        let la = fault::split_lines(&ta)
+        let lb = fault::split_lines(&tb)
+        o.horizon = below(&mut r, 5)
+        let edits = fault::diff_lines(&ta, &la, &tb, &lb, &o)
+        if !valid_script(&edits, &a, &b) || fault::edit_distance(&edits) != len(a) + len(b) - 2 * lcs_len(&a, &b) {
+            print(round)
+            return false
+        }
+        var out: bytes = seq_new()
+        fault::apply_edits(&ta, &la, &tb, &lb, &edits, &mut out)
+        var back: bytes = seq_new()
+        fault::apply_edits(&tb, &lb, &ta, &la, &fault::invert_edits(&edits), &mut back)
+        if !std::bytes_eq(&out, &tb) || !std::bytes_eq(&back, &ta) {
+            print(round)
+            return false
+        }
+    }
+    return true
+}
+
+fn test_prop_patience_script_is_valid() -> bool {
+    var r = Rng { state: 1004 }
+    var o = fault::options()
+    o.algorithm = Algorithm::Patience
+    for round in 0..400 {
+        let vocab = vocab_for(&mut r)
+        let a_len = below(&mut r, 60)
+        let a = gen_ids(&mut r, a_len, vocab)
+        let b = gen_pair_second(&mut r, &a, vocab)
+        let edits = fault::diff_i64(&widen(&a), &widen(&b), &o)
+        if !valid_script(&edits, &a, &b) {
+            print(round)
+            return false
+        }
+        if fault::edit_distance(&edits) < len(a) + len(b) - 2 * lcs_len(&a, &b) {
+            print(round)
+            return false
+        }
+    }
+    return true
+}
+
+fn test_prop_tiny_cost_limit_script_is_valid() -> bool {
+    var r = Rng { state: 1005 }
+    var o = fault::options()
+    for round in 0..300 {
+        o.cost_limit = 1 + below(&mut r, 4)
+        let vocab = vocab_for(&mut r)
+        let a_len = below(&mut r, 80)
+        let a = gen_ids(&mut r, a_len, vocab)
+        let b = gen_pair_second(&mut r, &a, vocab)
+        let edits = fault::diff_i64(&widen(&a), &widen(&b), &o)
+        if !valid_script(&edits, &a, &b) {
+            print(round)
+            return false
+        }
+    }
+    return true
+}
+
+fn test_prop_bytes_script_is_valid_and_minimal() -> bool {
+    var r = Rng { state: 1006 }
+    var o = fault::options()
+    o.minimal = true
+    for round in 0..300 {
+        let vocab = vocab_for(&mut r)
+        let a_len = below(&mut r, 50)
+        let a = gen_ids(&mut r, a_len, vocab)
+        let b = gen_pair_second(&mut r, &a, vocab)
+        var ba: bytes = seq_new()
+        for x in &a {
+            push(ba, (*x % 256) as u8)
+        }
+        var bb: bytes = seq_new()
+        for x in &b {
+            push(bb, (*x % 256) as u8)
+        }
+        let edits = fault::diff_bytes(&ba, &bb, &o)
+        if !valid_script(&edits, &a, &b) || fault::edit_distance(&edits) != len(a) + len(b) - 2 * lcs_len(&a, &b) {
+            print(round)
+            return false
+        }
+    }
+    return true
+}
+
+// A unified diff of any context, parsed and applied exactly, gives the second
+// text; applied in reverse to the second text it gives the first.
+fn test_prop_unified_diff_round_trips_through_patch() -> bool {
+    var r = Rng { state: 1007 }
+    for round in 0..300 {
+        let vocab = vocab_for(&mut r)
+        let a_len = below(&mut r, 50)
+        let a = gen_ids(&mut r, a_len, vocab)
+        let b = gen_pair_second(&mut r, &a, vocab)
+        let ta = render(&a, below(&mut r, 5) == 0)
+        let tb = render(&b, below(&mut r, 5) == 0)
+        let context = below(&mut r, 5)
+        var p: bytes = seq_new()
+        let differ = fault::unified_diff(&ta, &tb, &t("a"), &t("b"), context, &fault::options(), &mut p)
+        if differ == std::bytes_eq(&ta, &tb) {
+            print(round)
+            return false
+        }
+        match fault::parse_patch(&p) {
+            Ok(pp) => {
+                var fwd: bytes = seq_new()
+                let rf = fault::apply_patch(&ta, &p, &pp, 0, &exact(), &mut fwd)
+                var o = exact()
+                o.reverse = true
+                var back: bytes = seq_new()
+                let rb = fault::apply_patch(&tb, &p, &pp, 0, &o, &mut back)
+                if rf.rejected != 0 || rb.rejected != 0 || rf.already_applied != 0 || !std::bytes_eq(&fwd, &tb) || !std::bytes_eq(&back, &ta) {
+                    print(round)
+                    print(&p)
+                    return false
+                }
+            }
+            Err(e) => {
+                print(round)
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// Hunks are in order, do not overlap, hold every change, and their two
+// ranges differ in length by exactly what their edits add and remove.
+fn test_prop_hunks_are_consistent() -> bool {
+    var r = Rng { state: 1008 }
+    for round in 0..300 {
+        let vocab = vocab_for(&mut r)
+        let a_len = below(&mut r, 80)
+        let a = gen_ids(&mut r, a_len, vocab)
+        let b = gen_pair_second(&mut r, &a, vocab)
+        let edits = fault::diff_i64(&widen(&a), &widen(&b), &fault::options())
+        let context = below(&mut r, 5)
+        let hs = fault::hunks(&edits, context)
+        var covered = 0
+        var prev_end = -1
+        for h in &hs {
+            if h.a_start < 0 || h.a_end > len(a) || h.b_start < 0 || h.b_end > len(b) || h.a_start <= prev_end - 1 && prev_end > 0 && h.a_start < prev_end {
+                print(round)
+                return false
+            }
+            var delta = 0
+            for k in h.edit_start..h.edit_end {
+                let e = edits[k]
+                if kind_code(e.kind) != 0 {
+                    covered += 1
+                    delta += (e.b_end - e.b_start) - (e.a_end - e.a_start)
+                    if e.a_start < h.a_start || e.a_end > h.a_end {
+                        print(round)
+                        return false
+                    }
+                }
+            }
+            if (h.b_end - h.b_start) - (h.a_end - h.a_start) != delta {
+                print(round)
+                return false
+            }
+            if kind_code(edits[h.edit_start].kind) == 0 || kind_code(edits[h.edit_end - 1].kind) == 0 {
+                print(round)
+                return false
+            }
+            prev_end = h.a_end
+        }
+        var changes = 0
+        for e in &edits {
+            if kind_code(e.kind) != 0 {
+                changes += 1
+            }
+        }
+        if covered != changes {
+            print(round)
+            return false
+        }
+    }
+    return true
+}
+
+fn merge_plain(base: &bytes, ours: &bytes, theirs: &bytes, diff3: bool, out: &mut bytes) -> i32 {
+    var o = fault::merge_options()
+    o.diff3 = diff3
+    return fault::merge(base, ours, theirs, &o, out)
+}
+
+// merge(base, x, base) == x, merge(base, base, x) == x and
+// merge(base, x, x) == x, all without conflicts, in both styles.
+fn test_prop_merge_identities() -> bool {
+    var r = Rng { state: 1009 }
+    for round in 0..300 {
+        let vocab = vocab_for(&mut r)
+        let a_len = below(&mut r, 40)
+        let a = gen_ids(&mut r, a_len, vocab)
+        let b = gen_pair_second(&mut r, &a, vocab)
+        let base = render(&a, below(&mut r, 6) == 0)
+        let x = render(&b, below(&mut r, 6) == 0)
+        let diff3 = below(&mut r, 2) == 0
+        var o1: bytes = seq_new()
+        var o2: bytes = seq_new()
+        var o3: bytes = seq_new()
+        let c1 = merge_plain(&base, &x, &base, diff3, &mut o1)
+        let c2 = merge_plain(&base, &base, &x, diff3, &mut o2)
+        let c3 = merge_plain(&base, &x, &x, diff3, &mut o3)
+        if c1 != 0 || c2 != 0 || c3 != 0 || !std::bytes_eq(&o1, &x) || !std::bytes_eq(&o2, &x) || !std::bytes_eq(&o3, &x) {
+            print(round)
+            return false
+        }
+    }
+    return true
+}
+
+// Changes made in different halves of a text, with untouched lines between
+// them, always merge cleanly into the text with both sets of changes.
+fn test_prop_merge_disjoint_changes() -> bool {
+    var r = Rng { state: 1010 }
+    for round in 0..200 {
+        let vocab = 50
+        let head_len = 5 + below(&mut r, 20)
+        let head = gen_ids(&mut r, head_len, vocab)
+        let tail_len = 5 + below(&mut r, 20)
+        let tail = gen_ids(&mut r, tail_len, vocab)
+        let head2 = mutate(&mut r, &head, vocab, 10)
+        let tail2 = mutate(&mut r, &tail, vocab, 10)
+        let wall = "==== wall one\n==== wall two\n==== wall three\n"
+        var base = render(&head, false)
+        std::append_str(&mut base, &wall)
+        std::append_bytes(&mut base, &render(&tail, false))
+        var ours = render(&head2, false)
+        std::append_str(&mut ours, &wall)
+        std::append_bytes(&mut ours, &render(&tail, false))
+        var theirs = render(&head, false)
+        std::append_str(&mut theirs, &wall)
+        std::append_bytes(&mut theirs, &render(&tail2, false))
+        var want = render(&head2, false)
+        std::append_str(&mut want, &wall)
+        std::append_bytes(&mut want, &render(&tail2, false))
+        var out: bytes = seq_new()
+        let c = merge_plain(&base, &ours, &theirs, false, &mut out)
+        if c != 0 || !std::bytes_eq(&out, &want) {
+            print(round)
+            return false
+        }
+    }
+    return true
+}
+
+// Taking our side of every conflict gives our text where there are
+// conflicts and the merge elsewhere: with a marker-free vocabulary, the
+// number of `<<<<<<<` lines is the conflict count, and markers balance.
+fn test_prop_merge_markers_match_count() -> bool {
+    var r = Rng { state: 1011 }
+    for round in 0..300 {
+        let vocab = vocab_for(&mut r)
+        let a_len = below(&mut r, 40)
+        let a = gen_ids(&mut r, a_len, vocab)
+        let b = mutate(&mut r, &a, vocab, 8)
+        let c = mutate(&mut r, &a, vocab, 8)
+        let base = render(&a, false)
+        let ours = render(&b, false)
+        let theirs = render(&c, false)
+        let diff3 = below(&mut r, 2) == 0
+        var out: bytes = seq_new()
+        let n = merge_plain(&base, &ours, &theirs, diff3, &mut out)
+        let l = fault::split_lines(&out)
+        var opens = 0
+        var mids = 0
+        var closes = 0
+        var bases = 0
+        for s in &l.spans {
+            if std::bytes_eq_str(out[s.start:s.end], "<<<<<<<\n") {
+                opens += 1
+            } else if std::bytes_eq_str(out[s.start:s.end], "=======\n") {
+                mids += 1
+            } else if std::bytes_eq_str(out[s.start:s.end], ">>>>>>>\n") {
+                closes += 1
+            } else if std::bytes_eq_str(out[s.start:s.end], "|||||||\n") {
+                bases += 1
+            }
+        }
+        if opens != n || mids != n || closes != n || (diff3 && bases != n) || (!diff3 && bases != 0) {
+            print(round)
+            return false
+        }
+    }
+    return true
+}
+
+fn test_prop_words_cover_text() -> bool {
+    var r = Rng { state: 1012 }
+    let alphabet = t("ab_ 9\t.,(\n")
+    for round in 0..300 {
+        var x: bytes = seq_new()
+        let size = below(&mut r, 40)
+        for i in 0..size {
+            if below(&mut r, 12) == 0 {
+                push(x, (128 + below(&mut r, 128)) as u8)
+            } else {
+                let pick = below(&mut r, len(alphabet))
+                push(x, alphabet[pick])
+            }
+        }
+        let w = fault::split_words(&x)
+        let c = fault::split_chars(&x)
+        var pos = 0
+        for s in &w {
+            if s.start != pos || s.end <= s.start {
+                return false
+            }
+            pos = s.end
+        }
+        if pos != len(x) {
+            return false
+        }
+        pos = 0
+        for s in &c {
+            if s.start != pos || s.end <= s.start || s.end - s.start > 4 {
+                return false
+            }
+            pos = s.end
+        }
+        if pos != len(x) {
+            return false
+        }
+    }
+    return true
+}
+
+// Fuzzy application: a patch made from a -> b still applies to a text that
+// has extra lines in front, with the matching offset, and gives b with those
+// lines in front.
+fn test_prop_patch_applies_with_offset() -> bool {
+    var r = Rng { state: 1013 }
+    for round in 0..200 {
+        let a_len = 8 + below(&mut r, 30)
+        let a = gen_ids(&mut r, a_len, 1000)
+        let b = mutate(&mut r, &a, 1000, 6)
+        let ta = render(&a, false)
+        let tb = render(&b, false)
+        var p: bytes = seq_new()
+        // Context 3 with lines that are (nearly always) all different.
+        if !fault::unified_diff(&ta, &tb, &t("a"), &t("b"), 3, &fault::options(), &mut p) {
+            continue
+        }
+        let extra = 1 + below(&mut r, 5)
+        var shifted: bytes = seq_new()
+        var want: bytes = seq_new()
+        for k in 0..extra {
+            std::append_str(&mut shifted, "extra line\n")
+            std::append_str(&mut want, "extra line\n")
+        }
+        std::append_bytes(&mut shifted, &ta)
+        std::append_bytes(&mut want, &tb)
+        match fault::parse_patch(&p) {
+            Ok(pp) => {
+                // A first hunk that starts at line 1 without leading context
+                // is tied to the start of the file; skip those cases.
+                if pp.hunks[0].old_start <= 1 && kind_code_of_first(&pp) != 0 {
+                    continue
+                }
+                var out: bytes = seq_new()
+                let rep = fault::apply_patch(&shifted, &p, &pp, 0, &fault::apply_options(), &mut out)
+                if rep.rejected != 0 || !std::bytes_eq(&out, &want) {
+                    print(round)
+                    print(&p)
+                    return false
+                }
+                for h in &rep.hunks {
+                    if h.offset != extra {
+                        print(round)
+                        return false
+                    }
+                }
+            }
+            Err(e) => { return false }
+        }
+    }
+    return true
+}
+
+// 0 when the first hunk line of the patch is context.
+fn kind_code_of_first(p: &Patch) -> i32 {
+    if len(p.lines) == 0 {
+        return 1
+    }
+    match p.lines[0].kind {
+        Context => { return 0 }
+        _ => { return 1 }
+    }
+}
+
+// Two unrelated texts of 20 000 lines each over a small vocabulary: the cost
+// limit keeps the comparison fast, and the result is still a valid script.
+fn test_large_unrelated_inputs_finish() -> bool {
+    var r = Rng { state: 1014 }
+    let a = gen_ids(&mut r, 20000, 7)
+    let b = gen_ids(&mut r, 20000, 7)
+    let edits = fault::diff_i64(&widen(&a), &widen(&b), &fault::options())
+    return valid_script(&edits, &a, &b)
+}
+
+fn test_large_edited_text() -> bool {
+    var r = Rng { state: 1015 }
+    let a = gen_ids(&mut r, 30000, 5000)
+    let b = mutate(&mut r, &a, 5000, 2)
+    let ta = render(&a, false)
+    let tb = render(&b, false)
+    let la = fault::split_lines(&ta)
+    let lb = fault::split_lines(&tb)
+    let edits = fault::diff_lines(&ta, &la, &tb, &lb, &fault::options())
+    var out: bytes = seq_new()
+    fault::apply_edits(&ta, &la, &tb, &lb, &edits, &mut out)
+    return valid_script(&edits, &a, &b) && std::bytes_eq(&out, &tb)
+}
+
+// An inserted line next to equal lines is reported as far down as it can go.
+fn test_diff_ambiguous_insert_moves_down() -> bool {
+    return same(&ud("a\n", "c\na\na\n", 3), "--- a\n+++ b\n@@ -1 +1,3 @@\n+c\n+a\n a\n") &&
+        same(&ud("a\na\n", "b\na\na\nb\na\n", 3), "--- a\n+++ b\n@@ -1,2 +1,5 @@\n+b\n a\n a\n+b\n+a\n")
+}
+
+// A deletion and an insertion that can be lined up are reported together.
+fn test_diff_change_lines_up_with_other_side() -> bool {
+    return same(&ud("a\nb\n", "b\nb\n", 3), "--- a\n+++ b\n@@ -1,2 +1,2 @@\n-a\n+b\n b\n")
+}
+
+fn test_ignore_case_covers_a_to_z() -> bool {
+    var o = fault::options()
+    o.ignore_case = true
+    return same(&script_with("AZ\n", "az\n", &o), "=0-1/0-1") && same(&script_with("@[\n", "`{\n", &o), "~0-1/0-1")
+}
+
+// The second hunk is looked for where the first one's offset says, so of two
+// possible places it takes the later one.
+fn test_apply_offset_chooses_between_two_places() -> bool {
+    let p = "@@ -1,3 +1,3 @@\n a\n-a\n+b\n a\n@@ -5 +5,2 @@\n a\n+a\n"
+    let text = "a\nb\na\na\na\nb\n"
+    return same(&outcome(&text, &p, &fault::apply_options()), "A3+2 A6+1~1") && same(&patched(&text, &p, &fault::apply_options()), "a\nb\na\nb\na\nb\na\n")
+}
+
+// Conflicts separated by three lines or fewer are joined into one.
+fn test_merge_joins_close_conflicts() -> bool {
+    return same(&merged("e\nh\nd\nb\n", "c\ne\nh\nd\n", "k\ne\nh\nd\nb\ni\n"), "<<<<<<< O\nc\ne\nh\nd\n=======\nk\ne\nh\nd\nb\ni\n>>>>>>> T\n")
+}

@@ -1,0 +1,124 @@
+// cdiff: compare two files line by line, like `diff -u`.
+//
+//     cdiff [-U N] [-d] [-i] [-b] [-w] [--ignore-eol] [--patience] [--normal]
+//           [--label OLD --label NEW] A B
+//
+// Writes a unified diff of A and B with N lines of context (default 3) to
+// standard output; `--normal` writes plain `diff` format instead. The labels
+// on the `---` and `+++` lines are the file names unless `--label` is given
+// twice (there is no clock or file time in Cave's library, so no time stamp
+// is written; `diff -u --label A --label B A B` prints the same bytes).
+//
+//     -d            find a smallest set of changes
+//     -i            ignore ASCII case
+//     -b            ignore changes in the amount of white space
+//     -w            ignore all white space
+//     --ignore-eol  treat CRLF line ends as LF
+//     --patience    use the patience algorithm
+//
+// Exit status: 0 when the files are the same, 1 when they differ, 2 for a
+// usage error or a file that cannot be read.
+
+use fault::Algorithm
+
+fn usage() -> i32 {
+    let w = fs::write_str(2, "usage: cdiff [-U N] [-d] [-i] [-b] [-w] [--ignore-eol] [--patience] [--normal] [--label OLD --label NEW] A B\n")
+    return 2
+}
+
+fn cannot_read(path: &bytes) -> i32 {
+    var msg: bytes = seq_new()
+    std::append_str(&mut msg, "cdiff: cannot read ")
+    std::append_bytes(&mut msg, path)
+    push(msg, '\n')
+    let w = fs::write_all(2, &msg)
+    return 2
+}
+
+fn main() -> i32 {
+    var opts = fault::options()
+    var context = 3
+    var normal = false
+    var labels: [bytes] = seq_new()
+    var paths: [bytes] = seq_new()
+    let argc = args::count()
+    var i = 1
+    while i < argc {
+        var arg: bytes = seq_new()
+        let got = args::get(i, &mut arg)
+        i += 1
+        if std::bytes_eq_str(&arg, "-U") || std::bytes_eq_str(&arg, "--label") {
+            if i >= argc {
+                return usage()
+            }
+            var value: bytes = seq_new()
+            let got2 = args::get(i, &mut value)
+            i += 1
+            if std::bytes_eq_str(&arg, "--label") {
+                push(labels, value)
+            } else {
+                match std::parse_nonnegative_i64(&value) {
+                    Some(n) => {
+                        if n > 1000000 {
+                            return usage()
+                        }
+                        context = n as i32
+                    }
+                    None => { return usage() }
+                }
+            }
+        } else if std::bytes_eq_str(&arg, "-d") {
+            opts.minimal = true
+        } else if std::bytes_eq_str(&arg, "-i") {
+            opts.ignore_case = true
+        } else if std::bytes_eq_str(&arg, "-b") {
+            opts.ignore_space_change = true
+        } else if std::bytes_eq_str(&arg, "-w") {
+            opts.ignore_all_space = true
+        } else if std::bytes_eq_str(&arg, "--ignore-eol") {
+            opts.ignore_eol = true
+        } else if std::bytes_eq_str(&arg, "--patience") {
+            opts.algorithm = Algorithm::Patience
+        } else if std::bytes_eq_str(&arg, "--normal") {
+            normal = true
+        } else if len(arg) > 1 && arg[0] == '-' {
+            return usage()
+        } else {
+            push(paths, arg)
+        }
+    }
+    if len(paths) != 2 || (len(labels) != 0 && len(labels) != 2) {
+        return usage()
+    }
+    var a: bytes = seq_new()
+    match fs::read_all_bytes(&paths[0]) {
+        Ok(data) => { a = data }
+        Err(e) => { return cannot_read(&paths[0]) }
+    }
+    var b: bytes = seq_new()
+    match fs::read_all_bytes(&paths[1]) {
+        Ok(data) => { b = data }
+        Err(e) => { return cannot_read(&paths[1]) }
+    }
+    var out: bytes = seq_new()
+    var differ = false
+    if normal {
+        let la = fault::split_lines(&a)
+        let lb = fault::split_lines(&b)
+        opts.horizon = 0
+        let edits = fault::diff_lines(&a, &la, &b, &lb, &opts)
+        fault::render_normal(&a, &la, &b, &lb, &edits, &mut out)
+        differ = fault::edit_distance(&edits) > 0
+    } else if len(labels) == 2 {
+        differ = fault::unified_diff(&a, &b, &labels[0], &labels[1], context, &opts, &mut out)
+    } else {
+        differ = fault::unified_diff(&a, &b, &paths[0], &paths[1], context, &opts, &mut out)
+    }
+    if !fs::write_all(1, &out) {
+        return 2
+    }
+    if differ {
+        return 1
+    }
+    return 0
+}

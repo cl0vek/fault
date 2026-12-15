@@ -1,0 +1,169 @@
+// cpatch: apply a unified diff to a file, like `patch -o -`.
+//
+//     cpatch [-R] [-F N] [-n K] [--exact] [--no-detect] FILE PATCHFILE
+//
+// Applies the hunks for one file of PATCHFILE to FILE and writes the patched
+// text to standard output. FILE itself is not changed. What happened to each
+// hunk that did not apply cleanly in place is reported on standard error in
+// `patch`'s words.
+//
+//     -R           apply the patch in reverse
+//     -F N         allow up to N lines of fuzz (default 2)
+//     -n K         use the K-th file of the patch, counting from 1 (default 1)
+//     --exact      no fuzz and no moving: every hunk must fit where it says
+//     --no-detect  do not look for hunks that are already applied
+//
+// Exit status: 0 when every hunk was applied (or was already applied), 1 when
+// a hunk was rejected, 2 for a usage error, an unreadable file or a patch
+// that cannot be parsed.
+
+fn usage() -> i32 {
+    let w = fs::write_str(2, "usage: cpatch [-R] [-F N] [-n K] [--exact] [--no-detect] FILE PATCHFILE\n")
+    return 2
+}
+
+fn cannot_read(path: &bytes) -> i32 {
+    var msg: bytes = seq_new()
+    std::append_str(&mut msg, "cpatch: cannot read ")
+    std::append_bytes(&mut msg, path)
+    push(msg, '\n')
+    let w = fs::write_all(2, &msg)
+    return 2
+}
+
+fn append_hunk_number(index: i32, msg: &mut bytes) {
+    std::append_str(msg, "Hunk #")
+    std::append_i64_decimal(msg, (index as i64) + 1)
+}
+
+fn main() -> i32 {
+    var opts = fault::apply_options()
+    var which = 1
+    var paths: [bytes] = seq_new()
+    let argc = args::count()
+    var i = 1
+    while i < argc {
+        var arg: bytes = seq_new()
+        let got = args::get(i, &mut arg)
+        i += 1
+        if std::bytes_eq_str(&arg, "-F") || std::bytes_eq_str(&arg, "-n") {
+            if i >= argc {
+                return usage()
+            }
+            var value: bytes = seq_new()
+            let got2 = args::get(i, &mut value)
+            i += 1
+            match std::parse_nonnegative_i64(&value) {
+                Some(n) => {
+                    if n > 1000000 {
+                        return usage()
+                    }
+                    if std::bytes_eq_str(&arg, "-F") {
+                        opts.fuzz = n as i32
+                    } else {
+                        which = n as i32
+                    }
+                }
+                None => { return usage() }
+            }
+        } else if std::bytes_eq_str(&arg, "-R") {
+            opts.reverse = true
+        } else if std::bytes_eq_str(&arg, "--exact") {
+            opts.fuzz = 0
+            opts.max_offset = 0
+        } else if std::bytes_eq_str(&arg, "--no-detect") {
+            opts.detect_applied = false
+        } else if len(arg) > 1 && arg[0] == '-' {
+            return usage()
+        } else {
+            push(paths, arg)
+        }
+    }
+    if len(paths) != 2 {
+        return usage()
+    }
+    var text: bytes = seq_new()
+    match fs::read_all_bytes(&paths[0]) {
+        Ok(data) => { text = data }
+        Err(e) => { return cannot_read(&paths[0]) }
+    }
+    var ptext: bytes = seq_new()
+    match fs::read_all_bytes(&paths[1]) {
+        Ok(data) => { ptext = data }
+        Err(e) => { return cannot_read(&paths[1]) }
+    }
+    var msg: bytes = seq_new()
+    match fault::parse_patch(&ptext) {
+        Ok(patch) => {
+            if which < 1 || which > len(patch.files) {
+                let w = fs::write_str(2, "cpatch: the patch has no such file\n")
+                return 2
+            }
+            var out: bytes = seq_new()
+            let report = fault::apply_patch(&text, &ptext, &patch, which - 1, &opts, &mut out)
+            let first_hunk = patch.files[which - 1].hunk_start
+            for k in 0..len(report.hunks) {
+                let r = report.hunks[k]
+                let header = patch.hunks[first_hunk + k]
+                match r.status {
+                    Applied => {
+                        if r.fuzz == 0 && r.offset == 0 {
+                            // Nothing to say about a hunk that fitted in place.
+                            continue
+                        }
+                        append_hunk_number(k, &mut msg)
+                        std::append_str(&mut msg, " succeeded at ")
+                        std::append_i64_decimal(&mut msg, r.line as i64)
+                        if r.fuzz > 0 {
+                            std::append_str(&mut msg, " with fuzz ")
+                            std::append_i64_decimal(&mut msg, r.fuzz as i64)
+                        }
+                        if r.offset != 0 {
+                            std::append_str(&mut msg, " (offset ")
+                            std::append_i64_decimal(&mut msg, r.offset as i64)
+                            if r.offset == 1 || r.offset == -1 {
+                                std::append_str(&mut msg, " line)")
+                            } else {
+                                std::append_str(&mut msg, " lines)")
+                            }
+                        }
+                        std::append_str(&mut msg, ".\n")
+                    }
+                    AlreadyApplied => {
+                        append_hunk_number(k, &mut msg)
+                        std::append_str(&mut msg, " is already applied at ")
+                        std::append_i64_decimal(&mut msg, r.line as i64)
+                        std::append_str(&mut msg, ".\n")
+                    }
+                    Rejected => {
+                        append_hunk_number(k, &mut msg)
+                        std::append_str(&mut msg, " FAILED at ")
+                        if opts.reverse {
+                            std::append_i64_decimal(&mut msg, header.new_start as i64)
+                        } else {
+                            std::append_i64_decimal(&mut msg, header.old_start as i64)
+                        }
+                        std::append_str(&mut msg, ".\n")
+                    }
+                }
+            }
+            let w = fs::write_all(2, &msg)
+            if !fs::write_all(1, &out) {
+                return 2
+            }
+            if report.rejected > 0 {
+                return 1
+            }
+            return 0
+        }
+        Err(e) => {
+            std::append_str(&mut msg, "cpatch: ")
+            std::append_bytes(&mut msg, &paths[1])
+            std::append_str(&mut msg, ": ")
+            fault::append_parse_error(e, &mut msg)
+            push(msg, '\n')
+            let w = fs::write_all(2, &msg)
+            return 2
+        }
+    }
+}
